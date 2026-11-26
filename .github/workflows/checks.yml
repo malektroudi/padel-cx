@@ -1,8 +1,10 @@
-# The two suites that need no API key and make no model calls, so every push
-# gets the same answer: the booking engine and the correctness invariants
-# (concurrency, idempotency, the write gate). The eval suite is not here on
-# purpose — it calls Gemini, and the free tier rate-limits, so it would make
-# this job flaky and tell you about the quota rather than about the code.
+# The three suites that need no API key and make no model calls, so every push
+# gets the same answer: the booking engine, the correctness invariants
+# (concurrency, idempotency, the write gate), and the eval harness's own logic
+# (how it fits a rate limit, and how it tells an unscored run from a failed
+# one). The eval suite itself is not here on purpose — it calls Gemini, and the
+# free tier caps requests per minute and per day, so it would make this job
+# flaky and tell you about the quota rather than about the code.
 name: checks
 
 on:
@@ -42,6 +44,9 @@ jobs:
 
       - name: Correctness invariants
         run: python tests/test_invariants.py
+
+      - name: Eval harness logic
+        run: python tests/test_eval_harness.py
 
       - name: No secret reached a tracked file
         run: |

@@ -8,3 +8,5 @@ data/padel.db
 data/padel.db-wal
 data/padel.db-shm
 tests/evals/.sandbox/
+tests/evals/.last_run.json
+tests/evals/.chunks/

@@ -1,31 +1,75 @@
-"""Turn the latest ADK eval run into a readable report.
+"""Turn an ADK eval run into a readable report.
 
 `adk eval` prints pass/fail counts; this prints what actually happened - which
 case failed, what the agent was expected to call, what it called instead, and
 what it said. It also reports turn latency, which ADK records per invocation
 (total, model, tools).
 
-Usage:  .venv/Scripts/python.exe tests/evals/report.py [path/to/*.evalset_result.json]
+It distinguishes two things `adk eval` reports as one. A case that produced
+invocations and missed a threshold FAILED: the agent behaved wrongly. A case
+that produced no invocations at all was never scored - on a free-tier key that
+means the quota ran out mid-run - and it is reported as ERROR, outside the
+pass/fail denominator, because counting it as a behaviour failure would be a
+lie about the agent.
+
+Usage:
+    .venv/Scripts/python.exe tests/evals/report.py                    # latest run
+    .venv/Scripts/python.exe tests/evals/report.py path/to/*.json     # these files
+    .venv/Scripts/python.exe tests/evals/report.py --manifest tests/evals/.last_run.json
 """
 
 from __future__ import annotations
 
-import glob
+import argparse
 import json
-import os
 import statistics
-import sys
+from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent.parent
 HISTORY = ROOT / "padel_cx" / ".adk" / "eval_history"
 
 
+@lru_cache(maxsize=None)
+def results_in(path: str) -> tuple[dict, ...]:
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    return tuple(data["eval_case_results"])
+
+
 def latest() -> Path:
-    files = glob.glob(str(HISTORY / "*.json"))
+    files = list(HISTORY.glob("*.json"))
     if not files:
         raise SystemExit(f"no eval runs found in {HISTORY}")
-    return Path(max(files, key=os.path.getmtime))
+    return max(files, key=lambda p: p.stat().st_mtime)
+
+
+def scored(result: dict) -> bool:
+    """A case-run scored something only if it produced invocations."""
+    return bool(result.get("eval_metric_result_per_invocation"))
+
+
+def attempts_from_manifest(path: Path) -> list[dict]:
+    """One attempt per case-run the runner recorded, in the order it ran them."""
+    attempts = []
+    for entry in json.loads(path.read_text(encoding="utf-8")):
+        result = None
+        if entry.get("file"):
+            for candidate in results_in(entry["file"]):
+                if candidate["eval_id"] == entry["case"]:
+                    result = candidate
+                    break
+        attempts.append({"case": entry["case"], "run": entry.get("run", 0), "result": result})
+    return attempts
+
+
+def attempts_from_files(paths: list[Path]) -> list[dict]:
+    attempts = []
+    for path in paths:
+        for result in results_in(str(path)):
+            attempts.append({"case": result["eval_id"],
+                             "run": result.get("repetition_index", 0),
+                             "result": result})
+    return attempts
 
 
 def tools_of(invocation: dict) -> list[str]:
@@ -56,60 +100,112 @@ def said_by_user(invocation: dict) -> str:
 
 
 def main() -> int:
-    path = Path(sys.argv[1]) if len(sys.argv) > 1 else latest()
-    data = json.loads(path.read_text(encoding="utf-8"))
-    results = data["eval_case_results"]
+    parser = argparse.ArgumentParser()
+    parser.add_argument("paths", nargs="*", help="eval history files (default: the latest)")
+    parser.add_argument("--manifest", default="", help="a run manifest written by run_evals.py")
+    args = parser.parse_args()
+
+    if args.manifest:
+        attempts = attempts_from_manifest(Path(args.manifest))
+        source = Path(args.manifest).name
+    else:
+        paths = [Path(p) for p in args.paths] or [latest()]
+        attempts = attempts_from_files(paths)
+        source = ", ".join(p.name for p in paths)
 
     durations: list[float] = []
     model_times: list[float] = []
     failures = []
 
-    print(f"\neval run: {path.name}")
+    # Keep the suite's own order, and group the repeats of a case together.
+    order: list[str] = []
+    by_case: dict[str, list[dict]] = {}
+    for attempt in attempts:
+        if attempt["case"] not in by_case:
+            order.append(attempt["case"])
+            by_case[attempt["case"]] = []
+        by_case[attempt["case"]].append(attempt)
+
+    passed_runs = failed_runs = unscored_runs = 0
+    print(f"\neval run: {source}")
     print("-" * 78)
-    for result in results:
-        passed = result["final_eval_status"] == 1
-        scores = {m["metric_name"]: m.get("score") for m in result["overall_eval_metric_results"]}
-        traj = scores.get("tool_trajectory_avg_score")
-        resp = scores.get("response_match_score")
-        print(f"{'PASS' if passed else 'FAIL'}  {result['eval_id']:38} "
-              f"trajectory {traj if traj is None else f'{traj:.2f}'}   response {resp if resp is None else f'{resp:.2f}'}")
-        for turn in result["eval_metric_result_per_invocation"]:
-            actual, expected = turn["actual_invocation"], turn["expected_invocation"]
-            if actual.get("duration"):
-                durations.append(actual["duration"])
-            if actual.get("model_duration"):
-                model_times.append(actual["model_duration"])
-            if not passed:
-                missed = [m["metric_name"] for m in turn["eval_metric_results"]
-                          if m.get("score") is not None and m.get("threshold") is not None
-                          and m["score"] < m["threshold"]]
-                if missed:
-                    failures.append((result["eval_id"], expected, actual, missed))
+    for case in order:
+        tries = by_case[case]
+        ok = [a for a in tries if a["result"] and scored(a["result"])
+              and a["result"]["final_eval_status"] == 1]
+        bad = [a for a in tries if a["result"] and scored(a["result"])
+               and a["result"]["final_eval_status"] != 1]
+        missing = [a for a in tries if not (a["result"] and scored(a["result"]))]
+        passed_runs += len(ok)
+        failed_runs += len(bad)
+        unscored_runs += len(missing)
+
+        if bad:
+            label = "FAIL "
+        elif not ok:
+            label = "ERROR"
+        else:
+            label = "PASS "
+        count = f"{len(ok)}/{len(ok) + len(bad)}" if len(tries) > 1 else ""
+        note = f"  ({len(missing)} unscored)" if missing else ""
+
+        shown = (ok + bad)[-1]["result"] if (ok or bad) else None
+        scores = {m["metric_name"]: m.get("score")
+                  for m in (shown or {}).get("overall_eval_metric_results", [])}
+        traj, resp = scores.get("tool_trajectory_avg_score"), scores.get("response_match_score")
+        detail = ("not scored - the run produced no invocations"
+                  if shown is None else
+                  f"trajectory {traj if traj is None else f'{traj:.2f}'}   "
+                  f"response {resp if resp is None else f'{resp:.2f}'}")
+        print(f"{label} {case:38} {count:5} {detail}{note}")
+
+        for attempt in ok + bad:
+            result = attempt["result"]
+            for turn in result["eval_metric_result_per_invocation"]:
+                actual, expected = turn["actual_invocation"], turn["expected_invocation"]
+                if actual.get("duration"):
+                    durations.append(actual["duration"])
+                if actual.get("model_duration"):
+                    model_times.append(actual["model_duration"])
+                if result["final_eval_status"] != 1:
+                    missed = [m["metric_name"] for m in turn["eval_metric_results"]
+                              if m.get("score") is not None and m.get("threshold") is not None
+                              and m["score"] < m["threshold"]]
+                    if missed:
+                        failures.append((case, expected, actual, missed))
 
     if failures:
         print("\nfailures in detail")
         print("-" * 78)
-        for eval_id, expected, actual, missed in failures:
+        for case, expected, actual, missed in failures:
             want, got = tools_of(expected), tools_of(actual)
             if want == got:
                 continue  # this turn was fine; another turn in the case failed
-            print(f"\n{eval_id}")
+            print(f"\n{case}")
             print(f"  user      : {said_by_user(expected)}")
             print(f"  reference : {text_of(expected)[:160]}")
             print(f"  expected  : {want or '(no tool call)'}")
             print(f"  actual    : {got or '(no tool call)'}")
             print(f"  agent said: {text_of(actual)[:220]}")
+            print(f"  below     : {', '.join(missed)}")
 
-    passed = sum(1 for r in results if r["final_eval_status"] == 1)
     print("\n" + "-" * 78)
-    print(f"{passed}/{len(results)} cases passed")
+    graded = passed_runs + failed_runs
+    print(f"{passed_runs}/{graded} case-runs passed", end="")
+    if unscored_runs:
+        print(f"  -  {unscored_runs} not scored (no invocations; free-tier quota, "
+              f"not the agent)", end="")
+    print(f"  [{len(order)} case(s)]")
     if durations:
         ordered = sorted(durations)
         p95 = ordered[min(int(len(ordered) * 0.95), len(ordered) - 1)]
         print(f"turn latency: p50 {statistics.median(ordered):.2f}s  p95 {p95:.2f}s  "
               f"(model {statistics.median(model_times):.2f}s median) over {len(ordered)} turns")
-        print("note: free-tier 429 retries inflate the tail; p50 is the honest number")
-    return 0 if passed == len(results) else 1
+        print("note: 429 backoff inflates the tail; p50 is the honest number")
+
+    if failed_runs:
+        return 1
+    return 2 if unscored_runs else 0
 
 
 if __name__ == "__main__":

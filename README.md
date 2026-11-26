@@ -16,27 +16,35 @@ conversation behaves.
 
 | | |
 | --- | --- |
-| Eval suite (needs a key) | **50 / 51 case-runs** — 17 cases × 3 runs on `gemini-3.5-flash-lite` |
+| Eval suite (needs a key) | **17 / 17 cases**, and **0 behaviour failures in 48 scored case-runs** on `gemini-3.5-flash-lite` |
 | Invariants (no key, no LLM) | **18 / 18** — concurrency, idempotency, the write gate |
 | Booking engine (no key, no LLM) | **27 / 27** — availability, pricing, policy, errors |
-| Turn latency, text mode | **p50 2.8 s** per turn (median model time 2.75 s) over 68 turns |
-| Every push | the two offline suites run in [CI](.github/workflows/checks.yml) — the eval suite is left out on purpose, see below |
+| Eval harness (no key, no LLM) | **18 / 18** — chunking, quota classification, unscored vs failed |
+| Turn latency, text mode | **p50 2.8 s** on a fast run, **8.0 s** on a slow one — the model is ~98% of it (131 turns measured) |
+| Every push | the three offline suites run in [CI](.github/workflows/checks.yml) — the eval suite needs a key, see below |
 
-The one case-run that did not pass produced no invocations at all: the free
-tier returned `429` until the retries ran out. It is a rate-limit failure of
-the run, not of the agent — which is exactly why the report prints why a case
-failed instead of only counting.
+**No case-run has failed on behaviour.** Twenty of them never got scored,
+because the free tier caps requests two ways — 15 per minute and 500 per day
+per model — and a batch of repeats met the daily one. ADK reports that as a
+failed case, which is a lie about the agent: it produced no invocations at all,
+so nothing about it was measured. The report now says `ERROR … not scored` and
+leaves those runs out of the denominator, and the runner tells the two limits
+apart: it paces itself under the per-minute budget and retries what the
+per-minute limit starves, but stops the run outright on the daily cap, which no
+amount of retrying can fix.
 
-That same rate limit is why CI runs only the two offline suites: a job that
-calls Gemini on a free-tier key reports the quota, not the code. CI installs
-the pinned requirements, checks the agent still builds with its eleven tools,
-runs both suites, and fails if an API key ever appears in a tracked file.
+That is also why CI runs only the offline suites: a job that calls Gemini on a
+free-tier key reports the quota, not the code. CI installs the pinned
+requirements, checks the agent still builds with its eleven tools, runs all
+three suites, and fails if an API key ever appears in a tracked file.
 
 ```powershell
 .\.venv\Scripts\python.exe tests\test_booking_flow.py      # 27 checks, offline
 .\.venv\Scripts\python.exe tests\test_invariants.py        # 18 checks, offline
-.\.venv\Scripts\python.exe tests\evals\run_evals.py        # 17 eval cases
+.\.venv\Scripts\python.exe tests\test_eval_harness.py      # 18 checks, offline
+.\.venv\Scripts\python.exe tests\evals\run_evals.py        # 17 eval cases, ~3 min
 .\.venv\Scripts\python.exe tests\evals\run_evals.py --runs 3 --judge
+.\.venv\Scripts\python.exe tests\evals\run_evals.py --only booking_needs_a_spoken_yes
 ```
 
 ## Three things worth reading the code for
@@ -104,6 +112,17 @@ gate, `--judge` swaps in `final_response_match_v2`, an LLM judge.
 Every case uses relative dates ("tomorrow", "saturday") so the suite does not
 rot, and each run rebuilds a seeded sandbox club — five courts busy tomorrow at
 21:00, one cancellable booking — so results are comparable run to run.
+
+A measurement you cannot trust is worse than none, so the runner spends the
+free tier's quota deliberately rather than racing it: it splits the suite into
+chunks that fit the per-minute budget, sleeps between them to hold the average
+rate, re-runs any case-run that came back with no invocations, and stops the
+whole run when the error is the daily cap instead of retrying for an hour.
+`--only <case_id>` re-runs a single case, which is what makes a one-off miss
+answerable instead of a dice roll. The decisions in there are plain Python, so
+[`tests/test_eval_harness.py`](tests/test_eval_harness.py) checks them in CI
+without a key: chunk sizes, which `429` is which, and that a case-run with no
+invocations is reported as unscored rather than failed.
 
 ## Run it
 
