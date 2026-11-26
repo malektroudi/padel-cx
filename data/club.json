@@ -1,0 +1,112 @@
+{
+  "club": {
+    "name": "Padel Point",
+    "timezone": "Africa/Tunis",
+    "phone": "+216 70 123 456",
+    "address": "12 Rue des Oliviers, Lac 2, Tunis",
+    "open_time": "08:00",
+    "close_time": "23:00",
+    "slot_step_minutes": 30,
+    "allowed_durations": [60, 90, 120],
+    "cancellation_hours": 12,
+    "currency": "TND"
+  },
+  "courts": [
+    { "id": "C1", "name": "Court 1 - Panoramic", "surface": "indoor", "price_per_hour": 40 },
+    { "id": "C2", "name": "Court 2 - Panoramic", "surface": "indoor", "price_per_hour": 40 },
+    { "id": "C3", "name": "Court 3 - Center", "surface": "indoor", "price_per_hour": 45 },
+    { "id": "C4", "name": "Court 4 - Garden", "surface": "outdoor", "price_per_hour": 30 },
+    { "id": "C5", "name": "Court 5 - Garden", "surface": "outdoor", "price_per_hour": 30 }
+  ],
+  "coaches": [
+    {
+      "id": "CO1",
+      "name": "Yassine Ben Salah",
+      "levels": ["beginner", "intermediate"],
+      "languages": ["Arabic", "French", "English"],
+      "price_per_hour": 70,
+      "work_days": ["Mon", "Tue", "Wed", "Thu", "Fri"],
+      "work_hours": ["09:00", "21:00"]
+    },
+    {
+      "id": "CO2",
+      "name": "Ines Gharbi",
+      "levels": ["beginner", "intermediate", "advanced"],
+      "languages": ["French", "English", "Spanish"],
+      "price_per_hour": 90,
+      "work_days": ["Mon", "Wed", "Thu", "Sat", "Sun"],
+      "work_hours": ["10:00", "20:00"]
+    },
+    {
+      "id": "CO3",
+      "name": "Diego Martinez",
+      "levels": ["intermediate", "advanced", "competition"],
+      "languages": ["Spanish", "English"],
+      "price_per_hour": 120,
+      "work_days": ["Tue", "Wed", "Fri", "Sat"],
+      "work_hours": ["08:00", "19:00"]
+    }
+  ],
+  "clinics": [
+    {
+      "id": "CL1",
+      "title": "Beginner Bootcamp",
+      "level": "beginner",
+      "weekday": "Sat",
+      "start_time": "10:00",
+      "duration_minutes": 90,
+      "capacity": 8,
+      "price_per_player": 35,
+      "coach_id": "CO1",
+      "court_id": "C4"
+    },
+    {
+      "id": "CL2",
+      "title": "Intermediate Tactics & Drills",
+      "level": "intermediate",
+      "weekday": "Tue",
+      "start_time": "19:00",
+      "duration_minutes": 90,
+      "capacity": 6,
+      "price_per_player": 45,
+      "coach_id": "CO2",
+      "court_id": "C1"
+    },
+    {
+      "id": "CL3",
+      "title": "Competition Prep (Advanced)",
+      "level": "advanced",
+      "weekday": "Thu",
+      "start_time": "20:00",
+      "duration_minutes": 120,
+      "capacity": 4,
+      "price_per_player": 70,
+      "coach_id": "CO3",
+      "court_id": "C3"
+    },
+    {
+      "id": "CL4",
+      "title": "Ladies Morning Clinic",
+      "level": "beginner",
+      "weekday": "Wed",
+      "start_time": "10:30",
+      "duration_minutes": 90,
+      "capacity": 8,
+      "price_per_player": 35,
+      "coach_id": "CO2",
+      "court_id": "C5"
+    }
+  ],
+  "faq": [
+    { "q": "opening hours", "a": "The club is open every day from 08:00 to 23:00." },
+    { "q": "rackets and balls", "a": "Racket rental is 8 TND per session. A tube of balls is 20 TND. Courts always come with nets and lighting included." },
+    { "q": "how many players", "a": "Padel is played 2 vs 2. A court booking covers up to 4 players; singles play is allowed on the garden courts." },
+    { "q": "prices", "a": "Indoor courts are 40-45 TND per hour, outdoor garden courts 30 TND per hour. Private coaching is 70-120 TND per hour depending on the coach. Group clinics are 35-70 TND per player." },
+    { "q": "cancellation policy", "a": "Free cancellation up to 12 hours before the start time. Later cancellations are charged in full." },
+    { "q": "beginners", "a": "Yes - the Beginner Bootcamp on Saturdays at 10:00 includes rackets and is designed for first-time players." },
+    { "q": "shoes and dress code", "a": "Flat non-marking sport shoes are required on indoor courts. Sportswear only, no jeans." },
+    { "q": "payment", "a": "You can pay on site by card or cash. No prepayment is needed to hold a booking." },
+    { "q": "parking", "a": "Free parking for 40 cars next to the entrance." },
+    { "q": "membership", "a": "Membership is 400 TND per year and gives 15% off court bookings plus priority booking 14 days ahead." }
+  ]
+}
