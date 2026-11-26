@@ -1,5 +1,7 @@
 # Padel CX — voice booking agent (Google ADK)
 
+[![checks](https://github.com/malektroudi/padel-cx/actions/workflows/checks.yml/badge.svg)](https://github.com/malektroudi/padel-cx/actions/workflows/checks.yml)
+
 A customer-experience agent for a padel club: it books courts, private lessons
 and group trainings, moves or cancels bookings, and answers club questions — by
 voice or by text. Built on the **Google Agent Development Kit** with the Gemini
@@ -18,11 +20,17 @@ conversation behaves.
 | Invariants (no key, no LLM) | **18 / 18** — concurrency, idempotency, the write gate |
 | Booking engine (no key, no LLM) | **27 / 27** — availability, pricing, policy, errors |
 | Turn latency, text mode | **p50 2.8 s** per turn (median model time 2.75 s) over 68 turns |
+| Every push | the two offline suites run in [CI](.github/workflows/checks.yml) — the eval suite is left out on purpose, see below |
 
 The one case-run that did not pass produced no invocations at all: the free
 tier returned `429` until the retries ran out. It is a rate-limit failure of
 the run, not of the agent — which is exactly why the report prints why a case
 failed instead of only counting.
+
+That same rate limit is why CI runs only the two offline suites: a job that
+calls Gemini on a free-tier key reports the quota, not the code. CI installs
+the pinned requirements, checks the agent still builds with its eleven tools,
+runs both suites, and fails if an API key ever appears in a tracked file.
 
 ```powershell
 .\.venv\Scripts\python.exe tests\test_booking_flow.py      # 27 checks, offline
@@ -174,6 +182,5 @@ remembered in session state after the first booking.
 Deliberately not done yet, in the order I would do them: a Twilio bridge onto
 `/run_live` so it answers a real phone number; deployment to Cloud Run;
 OpenTelemetry traces and the operational metrics that matter for a voice line
-(containment, completion, turns-to-book); PII hygiene — phone numbers are
-stored and logged in the clear; and CI running the two offline suites on every
-push.
+(containment, completion, turns-to-book); and PII hygiene — phone numbers are
+stored and logged in the clear.

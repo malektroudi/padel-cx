@@ -1,0 +1,52 @@
+# The two suites that need no API key and make no model calls, so every push
+# gets the same answer: the booking engine and the correctness invariants
+# (concurrency, idempotency, the write gate). The eval suite is not here on
+# purpose — it calls Gemini, and the free tier rate-limits, so it would make
+# this job flaky and tell you about the quota rather than about the code.
+name: checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  offline-suites:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Agent imports and exposes its tools
+        run: python -c "from padel_cx.agent import root_agent; assert len(root_agent.tools) == 11, root_agent.tools; print(root_agent.name, len(root_agent.tools), 'tools')"
+
+      - name: Booking engine
+        run: python tests/test_booking_flow.py
+
+      - name: Correctness invariants
+        run: python tests/test_invariants.py
+
+      - name: No secret reached a tracked file
+        run: |
+          if git grep -nIE '(AIza[0-9A-Za-z_-]{20,}|AQ\.[0-9A-Za-z_-]{20,})' -- . ':!.github/workflows/checks.yml'; then
+            echo "::error::an API key looks committed"
+            exit 1
+          fi
+          echo "no API key in tracked files"
