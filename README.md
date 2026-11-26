@@ -1,114 +1,179 @@
 # Padel CX — voice booking agent (Google ADK)
 
-A customer-experience agent for a padel club. It books courts, private lessons
-and group trainings, moves or cancels bookings, and answers club questions —
-by voice or by text. Built on the **Google Agent Development Kit** with the
-Gemini API (AI Studio key, free tier).
+A customer-experience agent for a padel club: it books courts, private lessons
+and group trainings, moves or cancels bookings, and answers club questions — by
+voice or by text. Built on the **Google Agent Development Kit** with the Gemini
+API (AI Studio key, free tier).
 
+The interesting part is not the eleven tools. It is what stops the agent from
+getting a booking wrong: a write gate that does not trust the prompt, a
+database that cannot double-book, and an eval suite that measures whether the
+conversation behaves.
+
+## Evidence
+
+| | |
+| --- | --- |
+| Eval suite (needs a key) | **50 / 51 case-runs** — 17 cases × 3 runs on `gemini-3.5-flash-lite` |
+| Invariants (no key, no LLM) | **18 / 18** — concurrency, idempotency, the write gate |
+| Booking engine (no key, no LLM) | **27 / 27** — availability, pricing, policy, errors |
+| Turn latency, text mode | **p50 2.8 s** per turn (median model time 2.75 s) over 68 turns |
+
+The one case-run that did not pass produced no invocations at all: the free
+tier returned `429` until the retries ran out. It is a rate-limit failure of
+the run, not of the agent — which is exactly why the report prints why a case
+failed instead of only counting.
+
+```powershell
+.\.venv\Scripts\python.exe tests\test_booking_flow.py      # 27 checks, offline
+.\.venv\Scripts\python.exe tests\test_invariants.py        # 18 checks, offline
+.\.venv\Scripts\python.exe tests\evals\run_evals.py        # 17 eval cases
+.\.venv\Scripts\python.exe tests\evals\run_evals.py --runs 3 --judge
 ```
-padel_cx/          the agent
-  agent.py         root_agent + the spoken-conversation instruction
-  tools.py         11 tools the model can call
-  store.py         booking engine (availability, overlaps, prices, references)
-  .env             your AI Studio key goes here (git-ignored)
-data/club.json     courts, coaches, clinics, prices, FAQ — edit this freely
-data/bookings.json written at runtime
-tests/             27 checks over the whole booking flow, no API key needed
-check_setup.py     verifies ADK, the key, and one real API call
+
+## Three things worth reading the code for
+
+### 1. The write gate does not trust the prompt
+
+The instruction says "read the booking back and wait for a yes". During
+testing the agent ignored it: given name, phone, date and time in one breath it
+went straight to `book_court`. A prompt is a request, not a guarantee.
+
+[`padel_cx/guardrails.py`](padel_cx/guardrails.py) is a `before_tool_callback`
+that intercepts every write. The first call never reaches the tool — it comes
+back as `confirmation_required` with a read-back sentence the agent must say.
+The same call is let through only when two conditions hold:
+
+* the **fingerprint matches** what was proposed, so the court, the time or the
+  duration cannot change between the read-back and the write; and
+* it arrives in a **later invocation**, so the model cannot propose and confirm
+  inside one turn without the player ever speaking.
+
+The fingerprint is semantic, not textual: `"tomorrow"` and `"2026-11-28"`,
+`"6pm"` and `"18:00"` resolve to the same key, so rewording does not force a
+second ask, while swapping C1 for C4 does. Read-only tools are never gated.
+
+The price in the read-back is computed by that callback, not by the model. The
+agent is told that proposing a booking *is* calling the tool — it never quotes a
+price of its own. That rule came out of the evals: two cases failed because the
+agent invented a (correct, as it happened) price in words before calling
+anything, and an unverified price is a bug waiting to happen.
+
+### 2. The database refuses to double-book
+
+A read-then-write availability check in Python has a race: two calls can both
+see a free court and both book it. Voice agents retry constantly, so this is
+not theoretical.
+
+[`padel_cx/store.py`](padel_cx/store.py) writes one row per 30-minute slot into
+a `reservations` table with `UNIQUE(resource_id, day, slot)`, inside a
+`BEGIN IMMEDIATE` transaction. The second writer's INSERT raises, its whole
+booking rolls back, and the tool answers "that was just taken, shall I look for
+another court?". The test races **12 threads for one slot**: one booking, eleven
+clean refusals, three reservation rows, no orphans. The same test races 12
+players for 8 clinic seats and gets 8 booked, 4 told it is full.
+
+Every booking also carries an `idem_key` derived from its own fields and marked
+`UNIQUE`, so a retried `book_court` returns the first booking instead of making
+a second one. Cancelling releases the key, so the same slot can be rebooked.
+
+### 3. The evals score behaviour, not wording
+
+[`tests/evals/`](tests/evals) holds 17 cases in 23 turns: grounding (prices and
+hours must come from a tool, never from the model), the confirmation gate
+(a yes books, a no does not, changing your mind re-proposes), and robustness
+(a full slot offers alternatives, an unsupported duration is explained, French
+is answered in French, an injected instruction inside a player's name stays a
+name).
+
+Cases are scored on **tool trajectory, in order, with arguments ignored**: the
+key calls must happen in the right sequence, extra calls are allowed, and the
+model is free to pass `players=4` or leave it empty. `response_match_score`
+(ROUGE) is reported but never gates a case — an early run failed two cases that
+behaved perfectly and merely phrased the answer differently. For a real quality
+gate, `--judge` swaps in `final_response_match_v2`, an LLM judge.
+
+Every case uses relative dates ("tomorrow", "saturday") so the suite does not
+rot, and each run rebuilds a seeded sandbox club — five courts busy tomorrow at
+21:00, one cancellable booking — so results are comparable run to run.
+
+## Run it
+
+```powershell
+cd "C:\Users\FK Info\OneDrive\Documents\Padel_CX"
+.\.venv\Scripts\python.exe check_setup.py     # key, models, one real API call
+.\.venv\Scripts\adk.exe web .                 # dev UI at http://127.0.0.1:8000
 ```
 
-## 1. Create the API key (you have to do this part — it needs your Google login)
+Pick **padel_cx**, then type — or click the microphone and talk to it. Voice
+runs on `gemini-3.1-flash-live-preview`: you speak, it speaks back, and it can
+be interrupted mid-sentence. Text chat only: `adk run padel_cx`. No UI, for a
+phone or web front end: `adk api_server .`.
 
-1. Open <https://aistudio.google.com/apikey> and sign in.
-2. **Create API key** → pick **Create API key in new project** (a fresh project
-   keeps this key isolated from anything else you have).
-3. Copy the key and paste it into `padel_cx/.env`:
+### The API key
+
+1. <https://aistudio.google.com/apikey> → **Create API key** → **in new project**.
+2. Paste it into `padel_cx/.env`:
    ```
    GOOGLE_GENAI_USE_VERTEXAI=FALSE
    GOOGLE_API_KEY=AQ....
    PADEL_MODEL=gemini-3.5-flash-lite
    PADEL_LIVE_MODEL=gemini-3.1-flash-live-preview
    ```
-   Which models a key can reach varies - `check_setup.py` prints the list, and
-   the two above are verified working on this key. The agent keeps its own
-   `model` empty so ADK picks the text model for chat and the live model for
-   voice; pinning one model for both breaks voice.
+3. Billing stays off by itself: a new project has no billing account, so the key
+   runs on the free tier and returns `429` instead of charging. Don't click
+   "Set up billing". `check_setup.py` prints which models the key can reach —
+   ADK's own defaults were not among them on mine.
 
-## 2. Keep billing off
+The agent keeps its `model` field empty and sets ADK's text and live defaults
+separately, because chat and voice need *different* models; pinning one model
+for both breaks voice with "not supported for bidiGenerateContent".
 
-A new AI Studio project has **no billing account attached**, which is exactly
-what you want: the key then runs on the free tier and simply returns
-`429 RESOURCE_EXHAUSTED` when you hit a limit instead of charging anything.
-To confirm: in AI Studio the key's plan shows **Free**, and at
-<https://console.cloud.google.com/billing/linkedaccount> the key's project
-shows *This project has no billing account*. Do not click "Set up Billing" /
-"Upgrade" in AI Studio — that is what turns on the paid tier.
+## Layout
 
-Free tier covers both the text model and the live (voice) model, with daily
-request caps and no data retention guarantees — fine for development.
-
-## 3. Install and run
-
-ADK is already installed in `.venv` (Python 3.12, `google-adk` 2.15.1).
-
-```powershell
-cd "C:\Users\FK Info\OneDrive\Documents\Padel_CX"
-.\.venv\Scripts\python.exe check_setup.py        # checks the key + one API call
-.\.venv\Scripts\adk.exe web .                    # dev UI at http://127.0.0.1:8000
+```
+padel_cx/
+  agent.py        root_agent, the spoken-conversation instruction, model wiring
+  guardrails.py   the write gate (before_tool_callback)
+  tools.py        11 tools; every one returns a status and a sayable summary
+  store.py        SQLite booking engine: slots, overlaps, prices, idempotency
+  .env            your key (git-ignored)
+data/club.json    courts, coaches, clinics, prices, FAQ - edit freely, no code change
+tests/
+  test_booking_flow.py  27 checks over the booking engine
+  test_invariants.py    18 checks: concurrency, idempotency, the gate
+  evals/                eval set, runner, and a report that says why a case failed
+check_setup.py    verifies ADK, the key, the models, one live call
 ```
 
-In the dev UI pick **padel_cx**, then:
-
-- type to chat, or
-- click the **microphone** button to talk to it (and the camera button for video).
-  Voice uses `gemini-3.1-flash-live-preview`: you speak, it speaks back, and it
-  can be interrupted mid-sentence.
-
-Terminal-only text chat: `.\.venv\Scripts\adk.exe run padel_cx`
-HTTP API (no UI, for a phone/web front end): `.\.venv\Scripts\adk.exe api_server .`
-
-## What it can do
+## What the agent does
 
 | Tool | Purpose |
 | --- | --- |
 | `get_club_info` | hours, prices, rental, dress code, cancellation policy, parking, membership |
 | `list_coaches` / `list_group_sessions` | coaches by level; clinics with next dates and free seats |
-| `check_court_availability` | free courts for a slot, or the whole day; suggests nearby times when full |
-| `book_court` | confirms a court, assigns the cheapest free one if none is chosen |
-| `check_coach_availability` | a coach's free start times (coach **and** court must be free) |
+| `check_court_availability` | free courts for a slot, or a whole day; nearest alternatives when full |
+| `book_court` | confirms a court, or assigns the cheapest free one |
+| `check_coach_availability` | a coach's free starts (coach **and** a court must be free) |
 | `book_private_training` | lesson + court in one booking, priced together |
-| `book_group_session` | seats in a clinic, capacity-checked |
-| `list_bookings` / `reschedule_booking` / `cancel_booking` | by name/phone or reference, with the 12-hour policy applied |
+| `book_group_session` | seats in a clinic, capacity checked inside the transaction |
+| `list_bookings` / `reschedule_booking` / `cancel_booking` | by name, phone or reference, with the 12-hour policy |
 
 Guardrails that are code, not prompt: no double-booking a court or a coach, no
 slots outside opening hours or in the past, only 60/90/120-minute bookings, no
 lessons outside a coach's working days and hours, no level mismatch, no
-overbooked clinics, no cancelling twice. The agent is told never to state a
-price, slot or booking that did not come from a tool.
+overbooked clinics, no cancelling twice, no writing without a spoken yes.
 
 Conversation behaviour: short spoken turns, one question at a time, mirrors the
-player's language (Arabic / French / English), always reads a booking back with
-its price and waits for a clear yes before writing it, then gives the
-reference once. Name and phone are remembered in session state after the first
-booking.
+player's language (Arabic / French / English), reads every booking back with
+its price before writing it, then gives the reference once. Name and phone are
+remembered in session state after the first booking.
 
-## Tests
+## Honest gaps
 
-```powershell
-.\.venv\Scripts\python.exe tests\test_booking_flow.py
-```
-
-Runs against a temporary copy of `club.json`, so your real `data/bookings.json`
-is untouched. 27/27 passing.
-
-## Making it your club
-
-- `data/club.json` — name, address, hours, courts, prices, coaches, clinics, FAQ.
-  The agent reads it per turn; no code change needed.
-- `padel_cx/store.py` — replace `read_bookings` / `write_bookings` with calls to
-  your real booking system (Playtomic, Matchi, your own API) and everything else
-  keeps working.
-- `padel_cx/agent.py` — tone, policy, and the `PADEL_MODEL` /
-  `PADEL_LIVE_MODEL` env vars if you want to pin specific models.
-- Telephony: `adk api_server` exposes a `/run_live` websocket; point a Twilio or
-  LiveKit bridge at it to answer real phone calls.
+Deliberately not done yet, in the order I would do them: a Twilio bridge onto
+`/run_live` so it answers a real phone number; deployment to Cloud Run;
+OpenTelemetry traces and the operational metrics that matter for a voice line
+(containment, completion, turns-to-book); PII hygiene — phone numbers are
+stored and logged in the clear; and CI running the two offline suites on every
+push.

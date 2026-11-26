@@ -1,25 +1,41 @@
 """Booking engine for the Padel CX agent.
 
-Pure Python, no LLM involved: the club catalogue lives in ``data/club.json``
-and bookings are appended to ``data/bookings.json``. Swap the two ``_read_*``
-helpers for real API calls when you connect a club management system.
+The club catalogue (courts, coaches, clinics, prices, FAQ) is data in
+``data/club.json``. Bookings live in SQLite, and two invariants are enforced by
+the database rather than by the model or by Python checks:
+
+* **No double-booking.** A booking writes one row per 30-minute slot it
+  occupies into ``reservations``, which has ``UNIQUE(resource_id, day, slot)``.
+  Two concurrent sessions racing for the same court cannot both win: the second
+  INSERT raises IntegrityError inside its transaction and the whole booking
+  rolls back. A read-then-write check in Python cannot promise this.
+* **No duplicate booking on retry.** Every booking carries an ``idem_key``
+  derived from its own fields and marked UNIQUE. A voice agent retries - a
+  dropped websocket, a repeated tool call - and the retry returns the original
+  booking instead of making a second one.
+
+Writers open their transaction with BEGIN IMMEDIATE, so SQLite serialises them
+instead of failing late with "database is locked".
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import random
 import re
+import sqlite3
 import string
+from contextlib import contextmanager
 from datetime import date, datetime, time, timedelta
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 DATA_DIR = Path(os.environ.get("PADEL_DATA_DIR") or Path(__file__).resolve().parent.parent / "data")
 CLUB_FILE = DATA_DIR / "club.json"
-BOOKINGS_FILE = DATA_DIR / "bookings.json"
+DB_FILE = Path(os.environ.get("PADEL_DB") or DATA_DIR / "padel.db")
 
 WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
 _WEEKDAY_WORDS = {
@@ -32,9 +48,47 @@ _MONTHS = {
     "august": 8, "september": 9, "october": 10, "november": 11, "december": 12,
 }
 
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS bookings (
+    reference        TEXT PRIMARY KEY,
+    idem_key         TEXT UNIQUE,
+    kind             TEXT NOT NULL,
+    status           TEXT NOT NULL,
+    date             TEXT NOT NULL,
+    start_time       TEXT NOT NULL,
+    duration_minutes INTEGER NOT NULL,
+    court_id         TEXT,
+    coach_id         TEXT,
+    clinic_id        TEXT,
+    player_name      TEXT NOT NULL,
+    phone            TEXT NOT NULL,
+    players          INTEGER NOT NULL,
+    level            TEXT,
+    price            REAL NOT NULL,
+    created_at       TEXT NOT NULL,
+    cancelled_at     TEXT,
+    charged          INTEGER,
+    rescheduled_at   TEXT
+);
+CREATE TABLE IF NOT EXISTS reservations (
+    resource_id TEXT NOT NULL,
+    day         TEXT NOT NULL,
+    slot        TEXT NOT NULL,
+    reference   TEXT NOT NULL REFERENCES bookings(reference) ON DELETE CASCADE,
+    PRIMARY KEY (resource_id, day, slot)
+);
+CREATE INDEX IF NOT EXISTS reservations_by_reference ON reservations(reference);
+CREATE INDEX IF NOT EXISTS bookings_by_phone ON bookings(phone);
+CREATE INDEX IF NOT EXISTS bookings_by_day ON bookings(date, status);
+"""
+
 
 class BookingError(ValueError):
     """Raised for anything the caller can fix by asking the player again."""
+
+
+class SlotTaken(Exception):
+    """A resource was reserved by someone else while this booking was being written."""
 
 
 # --------------------------------------------------------------------------- data
@@ -62,34 +116,6 @@ def clinics() -> list[dict[str, Any]]:
     return club()["clinics"]
 
 
-def read_bookings() -> list[dict[str, Any]]:
-    if not BOOKINGS_FILE.exists():
-        return []
-    with BOOKINGS_FILE.open(encoding="utf-8") as fh:
-        return json.load(fh)
-
-
-def write_bookings(rows: list[dict[str, Any]]) -> None:
-    BOOKINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = BOOKINGS_FILE.with_suffix(".tmp")
-    with tmp.open("w", encoding="utf-8") as fh:
-        json.dump(rows, fh, indent=2, ensure_ascii=False)
-    tmp.replace(BOOKINGS_FILE)
-
-
-def active_bookings() -> list[dict[str, Any]]:
-    return [b for b in read_bookings() if b["status"] == "confirmed"]
-
-
-def new_reference() -> str:
-    alphabet = string.ascii_uppercase + string.digits
-    existing = {b["reference"] for b in read_bookings()}
-    while True:
-        ref = "PDL-" + "".join(random.choices(alphabet, k=5))
-        if ref not in existing:
-            return ref
-
-
 def find_court(court_id: str) -> dict[str, Any]:
     for court in courts():
         if court["id"].lower() == court_id.lower() or court["name"].lower() == court_id.lower():
@@ -111,6 +137,88 @@ def find_clinic(clinic_ref: str) -> dict[str, Any]:
         if needle == clinic["id"].lower() or needle and needle in clinic["title"].lower():
             return clinic
     raise BookingError(f"Unknown session '{clinic_ref}'. Sessions: {', '.join(c['id'] + ' ' + c['title'] for c in clinics())}.")
+
+
+# ---------------------------------------------------------------------- database
+
+
+def connect() -> sqlite3.Connection:
+    DB_FILE.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_FILE, timeout=10, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.executescript(SCHEMA)
+    return conn
+
+
+@contextmanager
+def writing() -> Iterator[sqlite3.Connection]:
+    """A serialised write transaction: BEGIN IMMEDIATE, commit, or roll back."""
+    conn = connect()
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        yield conn
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.close()
+
+
+def _row(row: sqlite3.Row | None) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    booking = dict(row)
+    booking.pop("idem_key", None)
+    if booking.get("charged") is not None:
+        booking["charged"] = bool(booking["charged"])
+    return booking
+
+
+def get_booking(reference: str) -> dict[str, Any] | None:
+    conn = connect()
+    try:
+        return _row(conn.execute("SELECT * FROM bookings WHERE reference = ?", (reference.strip().upper(),)).fetchone())
+    finally:
+        conn.close()
+
+
+def active_bookings() -> list[dict[str, Any]]:
+    conn = connect()
+    try:
+        rows = conn.execute("SELECT * FROM bookings WHERE status = 'confirmed' ORDER BY date, start_time").fetchall()
+        return [_row(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def bookings_for(player_name: str, phone: str) -> list[dict[str, Any]]:
+    conn = connect()
+    try:
+        rows = conn.execute(
+            """SELECT * FROM bookings WHERE status = 'confirmed'
+                 AND (REPLACE(phone, ' ', '') = REPLACE(?, ' ', '') OR (? != '' AND LOWER(player_name) LIKE ?))
+               ORDER BY date, start_time""",
+            (phone or "\x00", player_name, f"%{player_name.lower()}%"),
+        ).fetchall()
+        return [_row(r) for r in rows]
+    finally:
+        conn.close()
+
+
+def new_reference(conn: sqlite3.Connection) -> str:
+    alphabet = string.ascii_uppercase + string.digits
+    while True:
+        ref = "PDL-" + "".join(random.choices(alphabet, k=5))
+        if conn.execute("SELECT 1 FROM bookings WHERE reference = ?", (ref,)).fetchone() is None:
+            return ref
+
+
+def idem_key(**parts: Any) -> str:
+    payload = "|".join(f"{k}={parts[k]}" for k in sorted(parts))
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
 
 
 # ------------------------------------------------------------------- date / time
@@ -224,34 +332,67 @@ def slot_range(day: date, duration_minutes: int) -> list[time]:
     return out
 
 
-def _overlaps(day: date, start: time, minutes: int, booking: dict[str, Any]) -> bool:
-    if booking["date"] != day.isoformat():
-        return False
-    a0 = datetime.combine(day, start)
-    a1 = a0 + timedelta(minutes=minutes)
-    b0 = datetime.combine(day, parse_time(booking["start_time"]))
-    b1 = b0 + timedelta(minutes=booking["duration_minutes"])
-    return a0 < b1 and b0 < a1
+def slots_for(start: time, minutes: int) -> list[str]:
+    """The 30-minute slot labels a booking occupies, e.g. 19:00 + 90 -> 19:00, 19:30, 20:00."""
+    step = settings()["slot_step_minutes"]
+    base = datetime.combine(date(2000, 1, 1), start)
+    return [hhmm((base + timedelta(minutes=step * i)).time()) for i in range(minutes // step)]
 
 
 def is_past(day: date, start: time) -> bool:
     return datetime.combine(day, start) < datetime.now()
 
 
+# ------------------------------------------------------------------ availability
+
+
+def _scheduled_clinic_slots(day: date) -> dict[str, set[str]]:
+    """Court and coach slots the weekly clinic timetable occupies on ``day``."""
+    busy: dict[str, set[str]] = {}
+    for clinic in clinics():
+        if clinic["weekday"] != WEEKDAYS[day.weekday()]:
+            continue
+        taken = set(slots_for(parse_time(clinic["start_time"]), clinic["duration_minutes"]))
+        for resource in (clinic["court_id"], clinic["coach_id"]):
+            busy.setdefault(resource, set()).update(taken)
+    return busy
+
+
+def _reserved_slots(day: date, resource_id: str, conn: sqlite3.Connection | None = None) -> set[str]:
+    own = conn or connect()
+    try:
+        rows = own.execute(
+            "SELECT slot FROM reservations WHERE day = ? AND resource_id = ?", (day.isoformat(), resource_id)
+        ).fetchall()
+        return {r["slot"] for r in rows}
+    finally:
+        if conn is None:
+            own.close()
+
+
+def resource_is_free(resource_id: str, day: date, start: time, minutes: int,
+                     conn: sqlite3.Connection | None = None, ignore_reference: str = "") -> bool:
+    wanted = set(slots_for(start, minutes))
+    own = conn or connect()
+    try:
+        rows = own.execute(
+            "SELECT slot FROM reservations WHERE day = ? AND resource_id = ? AND reference != ?",
+            (day.isoformat(), resource_id, ignore_reference),
+        ).fetchall()
+        if wanted & {r["slot"] for r in rows}:
+            return False
+    finally:
+        if conn is None:
+            own.close()
+    return not (wanted & _scheduled_clinic_slots(day).get(resource_id, set()))
+
+
 def court_is_free(court_id: str, day: date, start: time, minutes: int) -> bool:
-    return not any(
-        b["court_id"] == court_id and _overlaps(day, start, minutes, b)
-        for b in active_bookings()
-        if b.get("court_id")
-    )
+    return resource_is_free(court_id, day, start, minutes)
 
 
 def coach_is_free(coach_id: str, day: date, start: time, minutes: int) -> bool:
-    return not any(
-        b["coach_id"] == coach_id and _overlaps(day, start, minutes, b)
-        for b in active_bookings()
-        if b.get("coach_id")
-    )
+    return resource_is_free(coach_id, day, start, minutes)
 
 
 def coach_works(coach: dict[str, Any], day: date, start: time, minutes: int) -> bool:
@@ -263,13 +404,15 @@ def coach_works(coach: dict[str, Any], day: date, start: time, minutes: int) -> 
 
 
 def free_courts(day: date, start: time, minutes: int, surface: str = "") -> list[dict[str, Any]]:
-    out = []
-    for court in courts():
-        if surface and court["surface"] != surface.lower():
-            continue
-        if court_is_free(court["id"], day, start, minutes):
-            out.append(court)
-    return out
+    conn = connect()
+    try:
+        return [
+            court for court in courts()
+            if (not surface or court["surface"] == surface.lower())
+            and resource_is_free(court["id"], day, start, minutes, conn)
+        ]
+    finally:
+        conn.close()
 
 
 def price_for(court: dict[str, Any], minutes: int) -> float:
@@ -286,11 +429,109 @@ def clinic_dates(clinic: dict[str, Any], weeks: int = 4) -> list[date]:
     return [first + timedelta(days=7 * i) for i in range(weeks)]
 
 
-def clinic_seats_left(clinic_id: str, day: date) -> int:
+def clinic_seats_left(clinic_id: str, day: date, conn: sqlite3.Connection | None = None) -> int:
     clinic = find_clinic(clinic_id)
-    taken = sum(
-        b.get("players", 1)
-        for b in active_bookings()
-        if b.get("clinic_id") == clinic["id"] and b["date"] == day.isoformat()
-    )
+    own = conn or connect()
+    try:
+        taken = own.execute(
+            """SELECT COALESCE(SUM(players), 0) AS n FROM bookings
+                WHERE clinic_id = ? AND date = ? AND status = 'confirmed'""",
+            (clinic["id"], day.isoformat()),
+        ).fetchone()["n"]
+    finally:
+        if conn is None:
+            own.close()
     return max(clinic["capacity"] - taken, 0)
+
+
+# ----------------------------------------------------------------------- writes
+
+
+def _insert(conn: sqlite3.Connection, booking: dict[str, Any], key: str, resources: list[str]) -> dict[str, Any]:
+    """Insert a booking and its slot reservations, or raise SlotTaken."""
+    columns = ", ".join(booking)
+    conn.execute(
+        f"INSERT INTO bookings (idem_key, {columns}) VALUES (?, {', '.join('?' * len(booking))})",
+        (key, *booking.values()),
+    )
+    day = booking["date"]
+    for resource_id in resources:
+        for slot in slots_for(parse_time(booking["start_time"]), booking["duration_minutes"]):
+            try:
+                conn.execute(
+                    "INSERT INTO reservations (resource_id, day, slot, reference) VALUES (?, ?, ?, ?)",
+                    (resource_id, day, slot, booking["reference"]),
+                )
+            except sqlite3.IntegrityError as exc:  # another session won this slot
+                raise SlotTaken(f"{resource_id} at {slot}") from exc
+    return _row(conn.execute("SELECT * FROM bookings WHERE reference = ?", (booking["reference"],)).fetchone())
+
+
+def create_booking(fields: dict[str, Any], resources: list[str]) -> tuple[str, dict[str, Any]]:
+    """Write a booking.
+
+    Returns ``("created", booking)``, ``("duplicate", booking)`` when the same
+    request was already written (idempotent retry), or raises SlotTaken.
+    """
+    key = idem_key(
+        kind=fields["kind"], date=fields["date"], start=fields["start_time"],
+        minutes=fields["duration_minutes"], court=fields.get("court_id"),
+        coach=fields.get("coach_id"), clinic=fields.get("clinic_id"),
+        phone=fields["phone"].replace(" ", ""), players=fields["players"],
+    )
+    with writing() as conn:
+        existing = conn.execute(
+            "SELECT * FROM bookings WHERE idem_key = ? AND status = 'confirmed'", (key,)
+        ).fetchone()
+        if existing is not None:
+            return "duplicate", _row(existing)
+        if fields.get("clinic_id"):
+            # Capacity is checked inside the write transaction, so two players
+            # cannot take the same last seat.
+            left = clinic_seats_left(fields["clinic_id"], parse_date(fields["date"]), conn)
+            if left < fields["players"]:
+                return "full", {"seats_left": left}
+        fields = {"reference": new_reference(conn), **fields}
+        return "created", _insert(conn, fields, key, resources)
+
+
+def cancel_booking_row(reference: str) -> dict[str, Any]:
+    """Cancel, free the slots, and release the idempotency key for a future rebooking."""
+    with writing() as conn:
+        row = conn.execute("SELECT * FROM bookings WHERE reference = ?", (reference.strip().upper(),)).fetchone()
+        if row is None:
+            raise BookingError(f"No booking found with reference {reference.strip().upper()}.")
+        if row["status"] != "confirmed":
+            raise BookingError(f"{row['reference']} is already {row['status']}.")
+        starts_at = datetime.combine(parse_date(row["date"]), parse_time(row["start_time"]))
+        late = starts_at - datetime.now() < timedelta(hours=settings()["cancellation_hours"])
+        conn.execute(
+            """UPDATE bookings SET status = 'cancelled', cancelled_at = ?, charged = ?, idem_key = NULL
+                WHERE reference = ?""",
+            (datetime.now().isoformat(timespec="seconds"), int(late), row["reference"]),
+        )
+        conn.execute("DELETE FROM reservations WHERE reference = ?", (row["reference"],))
+        return _row(conn.execute("SELECT * FROM bookings WHERE reference = ?", (row["reference"],)).fetchone())
+
+
+def move_booking(reference: str, day: date, start: time, court_id: str) -> dict[str, Any]:
+    """Move a booking to a new slot, re-reserving atomically."""
+    with writing() as conn:
+        row = conn.execute("SELECT * FROM bookings WHERE reference = ?", (reference.strip().upper(),)).fetchone()
+        booking = dict(row)
+        conn.execute("DELETE FROM reservations WHERE reference = ?", (booking["reference"],))
+        resources = [court_id] + ([booking["coach_id"]] if booking["coach_id"] else [])
+        for resource_id in resources:
+            for slot in slots_for(start, booking["duration_minutes"]):
+                try:
+                    conn.execute(
+                        "INSERT INTO reservations (resource_id, day, slot, reference) VALUES (?, ?, ?, ?)",
+                        (resource_id, day.isoformat(), slot, booking["reference"]),
+                    )
+                except sqlite3.IntegrityError as exc:
+                    raise SlotTaken(f"{resource_id} at {slot}") from exc
+        conn.execute(
+            "UPDATE bookings SET date = ?, start_time = ?, court_id = ?, rescheduled_at = ? WHERE reference = ?",
+            (day.isoformat(), hhmm(start), court_id, datetime.now().isoformat(timespec="seconds"), booking["reference"]),
+        )
+        return _row(conn.execute("SELECT * FROM bookings WHERE reference = ?", (booking["reference"],)).fetchone())

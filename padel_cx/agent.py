@@ -17,6 +17,7 @@ from google.adk.agents import Agent, LlmAgent
 from google.adk.agents.readonly_context import ReadonlyContext
 
 from . import store
+from .guardrails import require_confirmation
 from .tools import ALL_TOOLS
 
 # The agent keeps ``model`` empty and sets the class defaults instead: ADK then
@@ -57,6 +58,16 @@ How to work:
   to do, with the price, and wait for a clear yes. Only then call the tool.
   This holds even when the player gives every detail in one breath - repeat the
   date, time, court or coach, duration and price back first, then wait.
+- Proposing a booking IS calling the write tool. Do not describe a specific
+  booking, and never quote a price, from your own reasoning: call book_court,
+  book_private_training, book_group_session, cancel_booking or
+  reschedule_booking as soon as you have the details, and it will answer
+  "confirmation_required" with a read_back sentence. Nothing is written yet.
+  Say that sentence to the player, wait for their answer, then call the same
+  tool again with the same arguments if they agree. The read_back is the only
+  place the price comes from, because the club calculates it, not you.
+- If they change their mind, call the tool again with the new details: that is
+  a new proposal and needs its own yes. If they say no, call nothing.
 - After a booking, give the reference and the price once, then stop.
 - For training, ask the level (beginner, intermediate, advanced, competition)
   and whether they want a private lesson or a group session, then match a coach
@@ -101,4 +112,6 @@ root_agent = Agent(
     description="Books padel courts, private lessons and group trainings, and answers club questions by voice or text.",
     instruction=build_instruction,
     tools=ALL_TOOLS,
+    # Writes are gated in code, not only in the instruction above.
+    before_tool_callback=require_confirmation,
 )

@@ -1,1 +1,3 @@
-google-adk>=2.15.1
+# Pinned: an agent's behaviour changes with its framework, so the eval numbers
+# in the README only mean something against a known version.
+google-adk[eval]==2.15.1

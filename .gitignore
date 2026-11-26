@@ -2,6 +2,9 @@
 __pycache__/
 *.pyc
 .env
-data/bookings.json
-*.session.db
 .adk/
+data/bookings.json
+data/padel.db
+data/padel.db-wal
+data/padel.db-shm
+tests/evals/.sandbox/

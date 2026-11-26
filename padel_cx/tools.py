@@ -229,24 +229,24 @@ def book_court(date_text: str, time_text: str, duration_minutes: int, court_id: 
             court = min(free, key=lambda c: c["price_per_hour"])
 
         price = store.price_for(court, minutes)
-        booking = {
-            "reference": store.new_reference(),
-            "kind": "court",
-            "status": "confirmed",
-            "date": day.isoformat(),
-            "start_time": store.hhmm(start),
-            "duration_minutes": minutes,
-            "court_id": court["id"],
-            "coach_id": None,
-            "clinic_id": None,
-            "player_name": player_name,
-            "phone": phone,
-            "players": players or 4,
-            "price": price,
+        fields = {
+            "kind": "court", "status": "confirmed", "date": day.isoformat(),
+            "start_time": store.hhmm(start), "duration_minutes": minutes,
+            "court_id": court["id"], "coach_id": None, "clinic_id": None,
+            "player_name": player_name, "phone": phone, "players": players or 4,
+            "level": None, "price": price,
             "created_at": datetime.now().isoformat(timespec="seconds"),
         }
-        store.write_bookings(store.read_bookings() + [booking])
+        try:
+            outcome, booking = store.create_booking(fields, [court["id"]])
+        except store.SlotTaken:
+            return {"status": "unavailable",
+                    "summary": f"{court['name']} was taken a second before I wrote the booking. Shall I look for another court?"}
         _remember(tool_context, player_name, phone)
+        if outcome == "duplicate":
+            return _ok(f"That booking already exists - {court['name']} on {store.spoken_date(day)} at "
+                       f"{store.hhmm(start)}, reference {booking['reference']}. Nothing was booked twice.",
+                       booking=booking, duplicate=True)
         return _ok(
             f"Booked: {court['name']} on {store.spoken_date(day)} at {store.hhmm(start)} for {minutes} minutes, "
             f"{_money(price)}, reference {booking['reference']}.",
@@ -254,6 +254,7 @@ def book_court(date_text: str, time_text: str, duration_minutes: int, court_id: 
         )
     except BookingError as exc:
         return _err(str(exc))
+
 
 
 # --------------------------------------------------------------- training booking
@@ -335,25 +336,23 @@ def book_private_training(date_text: str, time_text: str, duration_minutes: int,
         court = min(free, key=lambda c: c["price_per_hour"])
 
         price = round(coach["price_per_hour"] * minutes / 60 + store.price_for(court, minutes), 2)
-        booking = {
-            "reference": store.new_reference(),
-            "kind": "private_training",
-            "status": "confirmed",
-            "date": day.isoformat(),
-            "start_time": store.hhmm(start),
-            "duration_minutes": minutes,
-            "court_id": court["id"],
-            "coach_id": coach["id"],
-            "clinic_id": None,
-            "player_name": player_name,
-            "phone": phone,
-            "players": players or 1,
-            "level": level.lower(),
-            "price": price,
+        fields = {
+            "kind": "private_training", "status": "confirmed", "date": day.isoformat(),
+            "start_time": store.hhmm(start), "duration_minutes": minutes,
+            "court_id": court["id"], "coach_id": coach["id"], "clinic_id": None,
+            "player_name": player_name, "phone": phone, "players": players or 1,
+            "level": level.lower() or None, "price": price,
             "created_at": datetime.now().isoformat(timespec="seconds"),
         }
-        store.write_bookings(store.read_bookings() + [booking])
+        try:
+            outcome, booking = store.create_booking(fields, [court["id"], coach["id"]])
+        except store.SlotTaken:
+            return {"status": "unavailable",
+                    "summary": f"{coach['name']} or the court was taken a second before I wrote it. Shall I try another time?"}
         _remember(tool_context, player_name, phone)
+        if outcome == "duplicate":
+            return _ok(f"That lesson is already booked - {coach['name']} on {store.spoken_date(day)} at "
+                       f"{store.hhmm(start)}, reference {booking['reference']}.", booking=booking, duplicate=True)
         return _ok(
             f"Booked: {minutes}-minute lesson with {coach['name']} on {store.spoken_date(day)} at {store.hhmm(start)} "
             f"on {court['name']}, {_money(price)} including the court, reference {booking['reference']}.",
@@ -386,40 +385,39 @@ def book_group_session(session_id: str, date_text: str, player_name: str, phone:
         start = store.parse_time(clinic["start_time"])
         if store.is_past(day, start):
             return _err("That session has already started.")
-        left = store.clinic_seats_left(clinic["id"], day)
-        if left < seats:
-            return {"status": "unavailable",
-                    "summary": f"Only {left} seat(s) left in {clinic['title']} on {store.spoken_date(day)}."
-                               if left else f"{clinic['title']} on {store.spoken_date(day)} is full.",
-                    "seats_left": left}
 
         coach = store.find_coach(clinic["coach_id"])
         price = round(clinic["price_per_player"] * seats, 2)
-        booking = {
-            "reference": store.new_reference(),
-            "kind": "group_training",
-            "status": "confirmed",
-            "date": day.isoformat(),
-            "start_time": clinic["start_time"],
-            "duration_minutes": clinic["duration_minutes"],
-            "court_id": clinic["court_id"],
-            "coach_id": clinic["coach_id"],
-            "clinic_id": clinic["id"],
-            "player_name": player_name,
-            "phone": phone,
-            "players": seats,
-            "price": price,
+        fields = {
+            "kind": "group_training", "status": "confirmed", "date": day.isoformat(),
+            "start_time": clinic["start_time"], "duration_minutes": clinic["duration_minutes"],
+            "court_id": clinic["court_id"], "coach_id": clinic["coach_id"], "clinic_id": clinic["id"],
+            "player_name": player_name, "phone": phone, "players": seats,
+            "level": clinic["level"], "price": price,
             "created_at": datetime.now().isoformat(timespec="seconds"),
         }
-        store.write_bookings(store.read_bookings() + [booking])
+        # The clinic timetable already reserves the court and the coach, so the
+        # booking holds seats only; capacity is checked inside the transaction.
+        outcome, booking = store.create_booking(fields, [])
+        if outcome == "full":
+            left = booking["seats_left"]
+            return {"status": "unavailable",
+                    "summary": (f"Only {left} seat(s) left in {clinic['title']} on {store.spoken_date(day)}."
+                                if left else f"{clinic['title']} on {store.spoken_date(day)} is full."),
+                    "seats_left": left}
         _remember(tool_context, player_name, phone)
+        left = store.clinic_seats_left(clinic["id"], day)
+        if outcome == "duplicate":
+            return _ok(f"Those seats are already held - {clinic['title']} on {store.spoken_date(day)}, "
+                       f"reference {booking['reference']}.", booking=booking, duplicate=True)
         return _ok(
             f"Booked: {seats} seat(s) in {clinic['title']} with {coach['name']} on {store.spoken_date(day)} "
             f"at {clinic['start_time']}, {_money(price)}, reference {booking['reference']}.",
-            booking=booking, seats_left=left - seats,
+            booking=booking, seats_left=left,
         )
     except BookingError as exc:
         return _err(str(exc))
+
 
 
 # ------------------------------------------------------------- manage a booking
@@ -450,12 +448,9 @@ def list_bookings(player_name: str, phone: str, tool_context: ToolContext) -> di
     if not name and not number:
         return _err("I need the name or the phone number on the booking.")
     rows = [
-        b for b in store.active_bookings()
-        if (number and b["phone"].replace(" ", "") == number.replace(" ", ""))
-        or (name and name.lower() in b["player_name"].lower())
+        b for b in store.bookings_for(name, number)
+        if not store.is_past(store.parse_date(b["date"]), store.parse_time(b["start_time"]))
     ]
-    rows = [b for b in rows if not store.is_past(store.parse_date(b["date"]), store.parse_time(b["start_time"]))]
-    rows.sort(key=lambda b: (b["date"], b["start_time"]))
     if not rows:
         return _ok("No upcoming bookings found under that name or number.", bookings=[])
     return _ok(" | ".join(_describe(b) for b in rows), bookings=rows)
@@ -468,23 +463,11 @@ def cancel_booking(reference: str, tool_context: ToolContext) -> dict[str, Any]:
         reference: booking reference such as "PDL-7K2QX".
     """
     try:
-        rows = store.read_bookings()
-        wanted = reference.strip().upper()
-        for booking in rows:
-            if booking["reference"] == wanted:
-                if booking["status"] != "confirmed":
-                    return _err(f"{wanted} is already {booking['status']}.")
-                starts_at = datetime.combine(store.parse_date(booking["date"]), store.parse_time(booking["start_time"]))
-                hours = store.settings()["cancellation_hours"]
-                late = starts_at - datetime.now() < timedelta(hours=hours)
-                booking["status"] = "cancelled"
-                booking["cancelled_at"] = datetime.now().isoformat(timespec="seconds")
-                booking["charged"] = late
-                store.write_bookings(rows)
-                note = (f" It is inside the {hours}-hour window, so it is charged in full."
-                        if late else " It is outside the cancellation window, so there is no charge.")
-                return _ok(f"Cancelled {wanted}.{note}", booking=booking)
-        return _err(f"No booking found with reference {wanted}.")
+        booking = store.cancel_booking_row(reference)
+        hours = store.settings()["cancellation_hours"]
+        note = (f" It is inside the {hours}-hour window, so it is charged in full."
+                if booking["charged"] else " It is outside the cancellation window, so there is no charge.")
+        return _ok(f"Cancelled {booking['reference']}.{note}", booking=booking)
     except BookingError as exc:
         return _err(str(exc))
 
@@ -498,9 +481,8 @@ def reschedule_booking(reference: str, date_text: str, time_text: str, tool_cont
         time_text: the new start time, or "" to keep the same time.
     """
     try:
-        rows = store.read_bookings()
         wanted = reference.strip().upper()
-        booking = next((b for b in rows if b["reference"] == wanted), None)
+        booking = store.get_booking(wanted)
         if booking is None:
             return _err(f"No booking found with reference {wanted}.")
         if booking["status"] != "confirmed":
@@ -516,27 +498,29 @@ def reschedule_booking(reference: str, date_text: str, time_text: str, tool_cont
         if start not in store.slot_range(day, minutes):
             return _err(f"{store.hhmm(start)} does not fit inside opening hours for {minutes} minutes.")
 
-        others = [b for b in store.active_bookings() if b["reference"] != wanted]
-
-        def free(check_id: str, key: str) -> bool:
-            return not any(b.get(key) == check_id and store._overlaps(day, start, minutes, b) for b in others)
-
-        if booking.get("coach_id"):
+        if booking["coach_id"]:
             coach = store.find_coach(booking["coach_id"])
-            if not store.coach_works(coach, day, start, minutes) or not free(coach["id"], "coach_id"):
-                return {"status": "unavailable", "summary": f"{coach['name']} is not available on {store.spoken_date(day)} at {store.hhmm(start)}."}
-        if not free(booking["court_id"], "court_id"):
-            alternatives = [c for c in store.courts() if c["id"] != booking["court_id"] and free(c["id"], "court_id")]
-            if not alternatives:
-                return {"status": "unavailable", "summary": f"No court is free on {store.spoken_date(day)} at {store.hhmm(start)}."}
-            booking["court_id"] = min(alternatives, key=lambda c: c["price_per_hour"])["id"]
+            if not store.coach_works(coach, day, start, minutes) or not store.resource_is_free(
+                    coach["id"], day, start, minutes, ignore_reference=wanted):
+                return {"status": "unavailable",
+                        "summary": f"{coach['name']} is not available on {store.spoken_date(day)} at {store.hhmm(start)}."}
 
-        booking["date"] = day.isoformat()
-        booking["start_time"] = store.hhmm(start)
-        booking["rescheduled_at"] = datetime.now().isoformat(timespec="seconds")
-        store.write_bookings(rows)
+        court_id = booking["court_id"]
+        if not store.resource_is_free(court_id, day, start, minutes, ignore_reference=wanted):
+            spare = [c for c in store.courts()
+                     if c["id"] != court_id
+                     and store.resource_is_free(c["id"], day, start, minutes, ignore_reference=wanted)]
+            if not spare:
+                return {"status": "unavailable",
+                        "summary": f"No court is free on {store.spoken_date(day)} at {store.hhmm(start)}."}
+            court_id = min(spare, key=lambda c: c["price_per_hour"])["id"]
+
+        try:
+            moved = store.move_booking(wanted, day, start, court_id)
+        except store.SlotTaken:
+            return {"status": "unavailable", "summary": "That slot was taken while I was moving the booking. Shall I try another time?"}
         return _ok(f"Moved {wanted} to {store.spoken_date(day)} at {store.hhmm(start)} on "
-                   f"{store.find_court(booking['court_id'])['name']}.", booking=booking)
+                   f"{store.find_court(moved['court_id'])['name']}.", booking=moved)
     except BookingError as exc:
         return _err(str(exc))
 
