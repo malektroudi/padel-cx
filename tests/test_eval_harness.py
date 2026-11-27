@@ -12,7 +12,9 @@ Run:  .venv/Scripts/python.exe tests/test_eval_harness.py
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import sys
 import tempfile
@@ -152,6 +154,52 @@ def main() -> int:
         unscored = [a for a in attempts if not (a["result"] and report.scored(a["result"]))]
         check((len(passed), len(failed), len(unscored)) == (1, 1, 2),
               "one passed, one failed, two never scored - the denominator is 2, not 4")
+
+    # --- a case that fails on the answer alone must still print the answer --
+
+    with tempfile.TemporaryDirectory() as tmp:
+        judged = {"eval_id": "full_slot_offers_alternatives", "final_eval_status": 2,
+                  "overall_eval_metric_results": [
+                      {"metric_name": "tool_trajectory_avg_score", "score": 1.0},
+                      {"metric_name": "final_response_match_v2", "score": 0.0}],
+                  "eval_metric_result_per_invocation": [{
+                      "actual_invocation": {
+                          "final_response": {"parts": [{"text": "WHAT-THE-AGENT-SAID"}]},
+                          "intermediate_data": {"invocation_events": [{"content": {"parts": [
+                              {"function_call": {"name": "check_availability"}}]}}]}},
+                      "expected_invocation": {
+                          "final_response": {"parts": [{"text": "the reference answer"}]},
+                          "user_content": {"parts": [{"text": "anything free at 9pm?"}]},
+                          "intermediate_data": {"tool_uses": [{"name": "check_availability"}]}},
+                      "eval_metric_results": [
+                          {"metric_name": "tool_trajectory_avg_score",
+                           "score": 1.0, "threshold": 1.0},
+                          {"metric_name": "final_response_match_v2",
+                           "score": 0.0, "threshold": 0.7}]}]}
+        history = Path(tmp) / "judged.json"
+        history.write_text(json.dumps({"eval_case_results": [judged]}), encoding="utf-8")
+        manifest = Path(tmp) / "m.json"
+        manifest.write_text(json.dumps(
+            [{"case": judged["eval_id"], "run": 0, "file": str(history), "scored": True}]),
+            encoding="utf-8")
+
+        report.results_in.cache_clear()
+        printed = io.StringIO()
+        argv = sys.argv[:]
+        sys.argv = ["report.py", "--manifest", str(manifest)]
+        try:
+            with contextlib.redirect_stdout(printed):
+                code = report.main()
+        finally:
+            sys.argv = argv
+        shown = printed.getvalue()
+
+        check(code == 1, "a case the judge failed makes the report exit non-zero")
+        check("judge 0.00" in shown, "the judge's score is printed, not the ROUGE column")
+        check("WHAT-THE-AGENT-SAID" in shown,
+              "a case that failed on the answer alone still prints what the agent said")
+        check("the answer is what failed" in shown,
+              "the report says the tools were right and the answer was not")
 
     failures = [label for ok, label in CHECKS if not ok]
     print(f"\n{len(CHECKS) - len(failures)}/{len(CHECKS)} checks passed")

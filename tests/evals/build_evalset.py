@@ -160,7 +160,8 @@ CASES = [
     case(
         "full_slot_offers_alternatives",
         turn("Any court tomorrow at nine in the evening?",
-             "Everything is taken at 21:00 tomorrow. The closest free starts are around 20:30 or 22:30.",
+             "Everything is taken at 21:00 tomorrow. The closest free starts are "
+             "19:30 and 19:00 — shall I check one of those?",
              [call("check_court_availability", date_text="tomorrow", time_text="21:00",
                    duration_minutes=90, surface="")]),
     ),

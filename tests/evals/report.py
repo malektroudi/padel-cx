@@ -208,15 +208,17 @@ def main() -> int:
         print("-" * 78)
         for case, expected, actual, missed in failures:
             want, got = tools_of(expected), tools_of(actual)
-            if want == got:
-                continue  # this turn was fine; another turn in the case failed
-            print(f"\n{case}")
+            # A turn only reaches this list if some metric was below its
+            # threshold. When the tools match, the answer is what failed - and
+            # that is exactly the case the judge exists to catch, so print it.
+            same = want == got
+            print(f"\n{case}   below threshold: {', '.join(missed)}")
             print(f"  user      : {said_by_user(expected)}")
-            print(f"  reference : {text_of(expected)[:160]}")
             print(f"  expected  : {want or '(no tool call)'}")
-            print(f"  actual    : {got or '(no tool call)'}")
-            print(f"  agent said: {text_of(actual)[:220]}")
-            print(f"  below     : {', '.join(missed)}")
+            print(f"  actual    : {got or '(no tool call)'}"
+                  + ("   <- right tools; the answer is what failed" if same else ""))
+            print(f"  reference : {text_of(expected)[:400]}")
+            print(f"  agent said: {text_of(actual)[:400]}")
 
     print("\n" + "-" * 78)
     graded = passed_runs + failed_runs

@@ -672,7 +672,7 @@
           "final_response": {
             "parts": [
               {
-                "text": "Everything is taken at 21:00 tomorrow. The closest free starts are around 20:30 or 22:30."
+                "text": "Everything is taken at 21:00 tomorrow. The closest free starts are 19:30 and 19:00 \u2014 shall I check one of those?"
               }
             ],
             "role": "model"
