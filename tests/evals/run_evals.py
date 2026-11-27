@@ -163,6 +163,12 @@ def daily_cap_hit(output: str) -> str:
     return found.group(1).split(".")[0] if found else "later"
 
 
+def quota_detail(output: str) -> str:
+    """Which model ran out, and what its cap is - the part worth acting on."""
+    found = re.search(r"limit: (\d+), model: ([\w.-]+)", output)
+    return f"{found.group(2)}, {found.group(1)} requests/day" if found else "this model"
+
+
 def newest_history(after: float) -> Path | None:
     files = [p for p in HISTORY.glob("*.json") if p.stat().st_mtime >= after - 1]
     return max(files, key=lambda p: p.stat().st_mtime) if files else None
@@ -260,9 +266,9 @@ def main() -> int:
                 print(f"  unscored: {', '.join(missing)}", flush=True)
                 stopped = daily_cap_hit(output)
                 if stopped:
-                    print(f"  the free tier's DAILY quota is spent - it returns in "
-                          f"{stopped}. Stopping here; what already scored is still "
-                          f"reported.", flush=True)
+                    print(f"  DAILY free-tier quota spent ({quota_detail(output)}) - it "
+                          f"returns in {stopped}. Stopping here; what already scored is "
+                          f"still reported.", flush=True)
                     break
                 print(tail(output), flush=True)
 
@@ -284,8 +290,8 @@ def main() -> int:
                 print(f"  {entry['case']}: still unscored", flush=True)
                 stopped = daily_cap_hit(output)
                 if stopped:
-                    print(f"  the free tier's DAILY quota is spent - it returns in "
-                          f"{stopped}. Stopping the retries.", flush=True)
+                    print(f"  DAILY free-tier quota spent ({quota_detail(output)}) - it "
+                          f"returns in {stopped}. Stopping the retries.", flush=True)
                     break
                 print(tail(output), flush=True)
 

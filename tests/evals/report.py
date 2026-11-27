@@ -43,6 +43,29 @@ def latest() -> Path:
     return max(files, key=lambda p: p.stat().st_mtime)
 
 
+def answer_score(result: dict) -> str:
+    """How the answer itself was scored, under whichever metric was configured.
+
+    `--judge` swaps ROUGE word overlap for an LLM judge, so the column has to
+    say which one produced the number - 0.45 means "phrased it differently"
+    from ROUGE and "the judge half-agreed" from the judge.
+    """
+    scores = {m["metric_name"]: m.get("score")
+              for m in result.get("overall_eval_metric_results", [])}
+    for name, label in (("final_response_match_v2", "judge"),
+                        ("response_match_score", "rouge")):
+        if scores.get(name) is not None:
+            return f"{label} {scores[name]:.2f}"
+    return "answer not scored"
+
+
+def cost_of(result: dict) -> tuple[float, float]:
+    """Tokens and model calls for one case-run, as ADK counted them."""
+    scores = {m["metric_name"]: m.get("score")
+              for m in result.get("overall_eval_metric_results", [])}
+    return scores.get("token_usage_v1") or 0.0, scores.get("inference_call_count_v1") or 0.0
+
+
 def scored(result: dict) -> bool:
     """A case-run scored something only if it produced invocations."""
     return bool(result.get("eval_metric_result_per_invocation"))
@@ -115,6 +138,8 @@ def main() -> int:
 
     durations: list[float] = []
     model_times: list[float] = []
+    tokens: list[float] = []
+    calls: list[float] = []
     failures = []
 
     # Keep the suite's own order, and group the repeats of a case together.
@@ -152,15 +177,19 @@ def main() -> int:
         shown = (ok + bad)[-1]["result"] if (ok or bad) else None
         scores = {m["metric_name"]: m.get("score")
                   for m in (shown or {}).get("overall_eval_metric_results", [])}
-        traj, resp = scores.get("tool_trajectory_avg_score"), scores.get("response_match_score")
+        traj = scores.get("tool_trajectory_avg_score")
         detail = ("not scored - the run produced no invocations"
                   if shown is None else
                   f"trajectory {traj if traj is None else f'{traj:.2f}'}   "
-                  f"response {resp if resp is None else f'{resp:.2f}'}")
+                  f"{answer_score(shown)}")
         print(f"{label} {case:38} {count:5} {detail}{note}")
 
         for attempt in ok + bad:
             result = attempt["result"]
+            spent, inferences = cost_of(result)
+            if spent:
+                tokens.append(spent)
+                calls.append(inferences)
             for turn in result["eval_metric_result_per_invocation"]:
                 actual, expected = turn["actual_invocation"], turn["expected_invocation"]
                 if actual.get("duration"):
@@ -204,6 +233,10 @@ def main() -> int:
               f"(model {statistics.median(model_times):.2f}s median) over {len(ordered)} turns")
         print(f"note: {slow} of {len(ordered)} turns took over 10s - a slow model "
               f"response, or 429 backoff when the quota bites. p50 is the typical turn.")
+    if tokens:
+        print(f"cost per case-run: {statistics.median(tokens):.0f} tokens median, "
+              f"{statistics.median(calls):.1f} model calls "
+              f"({sum(tokens) / 1000:.1f}k tokens for this run)")
 
     if failed_runs:
         return 1

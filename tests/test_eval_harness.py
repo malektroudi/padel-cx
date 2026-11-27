@@ -93,6 +93,10 @@ def main() -> int:
     check(runner.daily_cap_hit("") == "", "clean output is not mistaken for a quota error")
     check(runner.daily_cap_hit("some other failure") == "",
           "an unrelated failure is not mistaken for the daily cap")
+    check(runner.quota_detail(PER_DAY) == "gemini-3.5-flash-lite, 500 requests/day",
+          "the stop message names the model that ran out and its cap")
+    check(runner.quota_detail("no numbers here") == "this model",
+          "a quota error without a stated limit still reads sensibly")
 
     # --- the line between 'wrong' and 'never scored' ----------------------
 
