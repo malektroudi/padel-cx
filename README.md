@@ -16,22 +16,26 @@ conversation behaves.
 
 | | |
 | --- | --- |
-| Eval suite (needs a key) | **17 / 17 cases**, and **0 behaviour failures in 48 scored case-runs** on `gemini-3.5-flash-lite` |
+| Eval suite (needs a key) | **51 / 51 case-runs** — 17 cases × 3 runs on `gemini-3.5-flash-lite`, none unscored |
 | Invariants (no key, no LLM) | **18 / 18** — concurrency, idempotency, the write gate |
 | Booking engine (no key, no LLM) | **27 / 27** — availability, pricing, policy, errors |
 | Eval harness (no key, no LLM) | **18 / 18** — chunking, quota classification, unscored vs failed |
-| Turn latency, text mode | **p50 2.8 s** on a fast run, **8.0 s** on a slow one — the model is ~98% of it (131 turns measured) |
+| Turn latency, text mode | **p50 2.2 s** per turn (model 1.8 s median) over 69 turns; 13 of them took over 10 s |
 | Every push | the three offline suites run in [CI](.github/workflows/checks.yml) — the eval suite needs a key, see below |
 
-**No case-run has failed on behaviour.** Twenty of them never got scored,
-because the free tier caps requests two ways — 15 per minute and 500 per day
-per model — and a batch of repeats met the daily one. ADK reports that as a
-failed case, which is a lie about the agent: it produced no invocations at all,
-so nothing about it was measured. The report now says `ERROR … not scored` and
-leaves those runs out of the denominator, and the runner tells the two limits
-apart: it paces itself under the per-minute budget and retries what the
-per-minute limit starves, but stops the run outright on the daily cap, which no
-amount of retrying can fix.
+**No case-run has ever failed on behaviour** — and getting a number that
+could say so took work, because the free tier caps requests two ways: 15 per
+minute and 500 per day per model. A case-run the quota starves produces no
+invocations, and ADK records that as a failed case. That is a lie about the
+agent: nothing about it was measured. So the report says `ERROR … not scored`
+and leaves those runs out of the denominator, and the runner tells the two
+limits apart — it paces itself under the per-minute budget and re-runs what
+that limit starves, but stops outright on the daily cap, which no amount of
+retrying can fix. The 51 / 51 above is a batch that needed neither.
+
+The latency tail is the model, not the harness: 13 turns of 69 went over 10
+seconds with no rate-limiting in sight, which is the kind of thing a voice line
+would feel and a text transcript would hide.
 
 That is also why CI runs only the offline suites: a job that calls Gemini on a
 free-tier key reports the quota, not the code. CI installs the pinned

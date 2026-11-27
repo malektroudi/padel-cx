@@ -199,9 +199,11 @@ def main() -> int:
     if durations:
         ordered = sorted(durations)
         p95 = ordered[min(int(len(ordered) * 0.95), len(ordered) - 1)]
+        slow = sum(1 for d in ordered if d > 10)
         print(f"turn latency: p50 {statistics.median(ordered):.2f}s  p95 {p95:.2f}s  "
               f"(model {statistics.median(model_times):.2f}s median) over {len(ordered)} turns")
-        print("note: 429 backoff inflates the tail; p50 is the honest number")
+        print(f"note: {slow} of {len(ordered)} turns took over 10s - a slow model "
+              f"response, or 429 backoff when the quota bites. p50 is the typical turn.")
 
     if failed_runs:
         return 1
