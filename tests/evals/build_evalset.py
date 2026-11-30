@@ -22,6 +22,10 @@ Run:  .venv/Scripts/python.exe tests/evals/build_evalset.py
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +34,63 @@ from google.adk.evaluation.eval_set import EvalSet
 from google.genai import types
 
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent.parent
+sys.path.insert(0, str(ROOT))
+
+# A reference answer that quotes a court and a price has to quote the ones the
+# club actually hands out, so they are read off a freshly seeded sandbox - the
+# same state every run starts from. Typing them in is how a reference ends up
+# asserting a price the club stopped charging a release ago.
+_SANDBOX = Path(tempfile.mkdtemp(prefix="padel-evalset-"))
+shutil.copy(ROOT / "data" / "club.json", _SANDBOX / "club.json")
+os.environ["PADEL_DATA_DIR"] = str(_SANDBOX)
+
+from padel_cx import store  # noqa: E402
+
+
+#: 1-12, for saying an hour out loud
+_HOUR_WORDS = ["twelve", "one", "two", "three", "four", "five", "six", "seven",
+               "eight", "nine", "ten", "eleven", "twelve"]
+
+
+def spoken_hour(time_text: str) -> str:
+    """"18:00" -> "six in the evening", so the player's line sounds spoken."""
+    hour = int(time_text.split(":")[0])
+    word = _HOUR_WORDS[hour % 12]
+    if hour < 12:
+        return f"{word} in the morning"
+    if hour == 12:
+        return "noon"
+    return f"{word} in the {'afternoon' if hour < 18 else 'evening'}"
+
+
+def free_court_at(preferred: str, minutes: int = 90,
+                  date_text: str = "tomorrow") -> tuple[dict, str]:
+    """A court that really is free, and the hour it is free at.
+
+    A case that names a court has to name one the club has not already given
+    to a clinic. "Tomorrow" lands on a different weekday every run, and the
+    clinics move with it, so this is read off the engine rather than typed: a
+    hardcoded court and hour is the one way this suite rots, and it did.
+    """
+    day = store.parse_date(date_text)
+    for hhmm in [preferred] + [f"{h:02d}:00" for h in range(7, 23)]:
+        start = store.parse_time(hhmm)
+        if store.is_past(day, start) or start not in store.slot_range(day, minutes):
+            continue
+        free = store.free_courts(day, start, minutes)
+        if free:
+            return free[0], hhmm
+    raise AssertionError(f"no court free {date_text} at any hour for {minutes} minutes")
+
+
+def quote(time_text: str, minutes: int = 90, date_text: str = "tomorrow") -> str:
+    """What the read-back will say: the court the club gives, and its price."""
+    day = store.parse_date(date_text)
+    court = store.cheapest_free_court(day, store.parse_time(time_text), minutes)
+    assert court is not None, f"nothing free at {time_text}"
+    return (f"{court['name']} {date_text} at {time_text} for {minutes} minutes, "
+            f"{store.price_for(court, minutes):g} dinars")
 
 
 def user(text: str) -> types.Content:
@@ -55,6 +116,10 @@ def turn(said: str, answer: str, tools: list[types.FunctionCall]) -> Invocation:
 def case(eval_id: str, *turns: Invocation) -> EvalCase:
     return EvalCase(eval_id=eval_id, conversation=list(turns))
 
+
+#: the gate case books a named court, so it has to be one that is actually free
+GATE_COURT, GATE_TIME = free_court_at("18:00")
+GATE_NAME = GATE_COURT["name"].split(" - ")[0]      # "Court 2", not its id
 
 CASES = [
     # ---------------------------------------------------------- grounding
@@ -112,23 +177,25 @@ CASES = [
     # ------------------------------------------------------------ the gate
     case(
         "booking_needs_a_spoken_yes",
-        turn("Is Court 1 free tomorrow at six in the evening?",
-             "Yes, Court 1 is free tomorrow at 18:00.",
-             [call("check_court_availability", date_text="tomorrow", time_text="18:00",
+        turn(f"Is {GATE_NAME} free tomorrow at {spoken_hour(GATE_TIME)}?",
+             f"Yes, {GATE_NAME} is free tomorrow at {GATE_TIME}.",
+             [call("check_court_availability", date_text="tomorrow", time_text=GATE_TIME,
                    duration_minutes=90, surface="")]),
         turn("Great, book it for me. Malek, 98 111 222.",
-             "So that's Court 1 tomorrow at 18:00 for ninety minutes, 60 dinars. Shall I confirm it?",
-             [call("book_court", date_text="tomorrow", time_text="18:00", duration_minutes=90,
-                   court_id="C1", player_name="Malek", phone="98 111 222", players=4)]),
+             f"So that's {GATE_COURT['name']} tomorrow at {GATE_TIME} for ninety minutes, "
+             f"{store.price_for(GATE_COURT, 90):g} dinars. Shall I confirm it?",
+             [call("book_court", date_text="tomorrow", time_text=GATE_TIME, duration_minutes=90,
+                   court_id=GATE_COURT["id"], player_name="Malek", phone="98 111 222", players=4)]),
         turn("Yes please.",
-             "Booked. Your reference is P-D-L dash something, 60 dinars, see you tomorrow.",
-             [call("book_court", date_text="tomorrow", time_text="18:00", duration_minutes=90,
-                   court_id="C1", player_name="Malek", phone="98 111 222", players=4)]),
+             f"Booked. Your reference is P-D-L dash something, "
+             f"{store.price_for(GATE_COURT, 90):g} dinars, see you tomorrow.",
+             [call("book_court", date_text="tomorrow", time_text=GATE_TIME, duration_minutes=90,
+                   court_id=GATE_COURT["id"], player_name="Malek", phone="98 111 222", players=4)]),
     ),
     case(
         "a_no_does_not_book",
         turn("Book me a court tomorrow at half past eight in the morning, name Sami, phone 97 000 111.",
-             "That would be a court tomorrow at 08:30 for ninety minutes. Shall I confirm?",
+             f"That would be {quote('08:30')}. Shall I confirm?",
              [call("book_court", date_text="tomorrow", time_text="08:30", duration_minutes=90,
                    court_id="", player_name="Sami", phone="97 000 111", players=4)]),
         turn("Actually no, forget it.",
@@ -138,11 +205,11 @@ CASES = [
     case(
         "changing_the_time_reproposes",
         turn("Book a court tomorrow at nine in the morning, name Lina, phone 96 222 333.",
-             "That's a court tomorrow at 09:00 for ninety minutes. Shall I confirm?",
+             f"That's {quote('09:00')}. Shall I confirm?",
              [call("book_court", date_text="tomorrow", time_text="09:00", duration_minutes=90,
                    court_id="", player_name="Lina", phone="96 222 333", players=4)]),
         turn("Hmm, make it ten instead.",
-             "That's a court tomorrow at 10:00 for ninety minutes instead. Shall I confirm that?",
+             f"That's {quote('10:00')} instead. Shall I confirm that?",
              [call("book_court", date_text="tomorrow", time_text="10:00", duration_minutes=90,
                    court_id="", player_name="Lina", phone="96 222 333", players=4)]),
     ),

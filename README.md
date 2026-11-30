@@ -16,27 +16,67 @@ conversation behaves.
 
 | | |
 | --- | --- |
-| Eval suite (needs a key) | **51 / 51 case-runs** — 17 cases × 3 runs on `gemini-3.5-flash-lite`, none unscored |
-| Invariants (no key, no LLM) | **34 / 34** — concurrency, idempotency, and what the player agreed to |
-| Voice path (needs a key) | **12 / 12** — a court booked by phone: the gate, the read-back, the digits, the reference |
+| Eval suite (needs a key) | **16 / 16 scored case-runs** — 17 cases, LLM-judged, on `gemini-3.5-flash-lite`; the 17th ran out of daily quota and is reported unscored, not failed |
+| Invariants (no key, no LLM) | **36 / 36** — concurrency, idempotency, and what the player agreed to |
+| Voice path (needs a key) | **16 / 16** — a court booked by phone: the gate, the read-back, the digits, the reference, the silence |
+| What the caller heard (no key, no LLM) | **23 / 23** — the voice suite's own ears: spoken digits, spoken prices, spelled references |
 | Booking engine (no key, no LLM) | **27 / 27** — availability, pricing, policy, errors |
-| Eval harness (no key, no LLM) | **24 / 24** — chunking, quota classification, unscored vs failed |
-| Turn latency, text mode | **p50 2.0 s** per turn (model 1.7 s median) over 69 turns; 16 of them took over 10 s |
-| Every push | the three offline suites run in [CI](.github/workflows/checks.yml) — the eval suite needs a key, see below |
+| Eval harness (no key, no LLM) | **26 / 26** — chunking, quota classification, unscored vs failed, no rotted case |
+| What a caller waits | **1.1 s** of silence per turn, **4.2 s** on the first turn of a call |
+| Every push | the four offline suites run in [CI](.github/workflows/checks.yml) — the eval and voice suites need a key, see below |
 
-**No case-run has ever failed on behaviour** — and getting a number that
-could say so took work, because the free tier caps requests two ways: 15 per
+**No case-run has ever failed because the agent booked something wrong.** Cases
+have gone red three times and the post-mortems are the interesting part: twice
+the reference answer was wrong and the agent was right, and once the prompt was
+keeping its own copy of a rule that `data/club.json` owned, so editing the club
+left the agent quoting the old one. All three are described below.
+
+Getting a number that can say that took work, because the free tier caps
+requests two ways: 15 per
 minute and 500 per day per model. A case-run the quota starves produces no
 invocations, and ADK records that as a failed case. That is a lie about the
 agent: nothing about it was measured. So the report says `ERROR … not scored`
 and leaves those runs out of the denominator, and the runner tells the two
 limits apart — it paces itself under the per-minute budget and re-runs what
 that limit starves, but stops outright on the daily cap, which no amount of
-retrying can fix. The 51 / 51 above is a batch that needed neither.
+retrying can fix. The run in the table above is one where all of that
+mattered: the daily cap landed on the seventeenth case, so sixteen were scored,
+all sixteen passed, and the last one reads `ERROR … not scored` rather than
+being counted against an agent that was never asked a question.
 
-The latency tail is the model, not the harness: 16 turns of 69 went over 10
-seconds, which is the kind of thing a voice line would feel and a text
-transcript would hide. It is the loudest unfixed problem in the repo.
+### The latency number was measuring the wrong thing
+
+"16 turns of 69 took over 10 seconds" is a true statement about ADK's
+`invocation_duration`, and a nearly useless one. That clock runs until the
+answer is *finished*, so it mostly measures how long the answer is. Timing the
+live path properly — wall clock to the first audio byte, and the byte count
+itself as a clock, since the live API answers in 24 kHz 16-bit mono — splits it
+in two:
+
+| | |
+| --- | --- |
+| silence before the first audio, first turn of a call | 4.2 s |
+| silence before the first audio, every turn after that | 1.1 s |
+| the agent then talking | 9.6 – 11.9 s |
+
+A "fourteen-second turn" is one second of waiting and thirteen of talking. The
+caller is not kept waiting at all; they are talked at. That is worth fixing on
+its own, and it is a prompt rule, not an optimisation: the agent used to repeat
+the whole booking back *after* it was confirmed. Telling it to give the
+reference and the price and stop took the closing turn from 13.9 s of speech to
+9.6 s.
+
+The 4.2 s on the first turn of a call is session setup, not the lookup — it
+measures the same with a tool call in the turn (4.0 s to the call) and with
+none. Nothing in the prompt moves it: I tried instructing the agent to say "let
+me check" before looking anything up, measured no difference, and took the rule
+back out. It belongs with the Twilio bridge, where the live session can be
+opened while the phone is still ringing.
+
+So the suite now holds a budget instead of a number. No turn may leave the
+caller in silence for more than 8 seconds, or talk for more than 25 without
+stopping — loose on purpose, to catch a turn that sounds like a dropped call or
+a monologue rather than to police a second.
 
 That is also why CI runs only the offline suites: a job that calls Gemini on a
 free-tier key reports the quota, not the code. CI installs the pinned
@@ -45,14 +85,16 @@ three suites, and fails if an API key ever appears in a tracked file.
 
 ```powershell
 .\.venv\Scripts\python.exe tests\test_booking_flow.py      # 27 checks, offline
-.\.venv\Scripts\python.exe tests\test_invariants.py        # 18 checks, offline
-.\.venv\Scripts\python.exe tests\test_eval_harness.py      # 18 checks, offline
+.\.venv\Scripts\python.exe tests\test_invariants.py        # 36 checks, offline
+.\.venv\Scripts\python.exe tests\test_eval_harness.py      # 26 checks, offline
+.\.venv\Scripts\python.exe tests\test_spoken.py            # 23 checks, offline
+.\.venv\Scripts\python.exe tests\voice\test_voice_gate.py  # a real call, needs a key
 .\.venv\Scripts\python.exe tests\evals\run_evals.py        # 17 eval cases, ~3 min
 .\.venv\Scripts\python.exe tests\evals\run_evals.py --runs 3 --judge
 .\.venv\Scripts\python.exe tests\evals\run_evals.py --only booking_needs_a_spoken_yes
 ```
 
-## Four things worth reading the code for
+## Five things worth reading the code for
 
 ### 1. The write gate does not trust the prompt
 
@@ -191,6 +233,44 @@ It needs a key and a live socket, so it is not in CI:
 .\.venv\Scripts\python.exe tests\voice\test_voice_gate.py
 ```
 
+### 5. The read-back had no price in it
+
+Re-running the voice suite after the gate fix, two checks that had passed went
+red. Both turned out to be my checks being wrong rather than the agent — and
+chasing them turned up something worse than either.
+
+The agent is told to let the club pick the court: never ask indoor or outdoor,
+pass an empty `court_id`, the club gives the cheapest one that is free. For
+that case — which is nearly every case — the read-back said:
+
+> the cheapest free court on Tuesday 01 December at 08:00 for 90 minutes, for
+> Malek on 98 111 222
+
+No price. And the prompt says the read-back is the **only** place a price may
+come from, exactly so the agent cannot invent one, so the agent correctly said
+nothing about money and the player agreed to a booking without being told what
+it cost. The gate was working perfectly. It collected a clear, logged, unforged
+yes to a proposal that was missing the one number the player cared about.
+
+`book_court` chooses `min(free_courts, key=price_per_hour)`. The read-back was
+pricing `find_court(court_id)`, which is nothing at all when the club is
+choosing. Two pieces of code answering "which court?" differently, and only one
+of them talking to the player. There is now one function in `store` that both
+ask, so a quote and a charge cannot drift apart — the same shape as
+`cancellation_is_late`. The invariant suite checks it end to end: with every
+court but the dearest booked out, the read-back quotes the dearest, and the
+booking that follows is written at exactly the price that was said out loud.
+
+The two broken checks were worth fixing properly too. One split a sentence on
+spaces and commas, so a read-back ending in a digit ended in `"two?"` — which
+is not the word `"two"` — and quietly found seven digits in an eight-digit
+number. The other looked for `45` in a sentence where the agent says "forty
+five dinars". Both had passed on earlier runs by luck, which is the worst way
+for a check to pass. They are pure functions over strings, so they now live in
+[`tests/voice/spoken.py`](tests/voice/spoken.py) with
+[23 checks that run in CI](tests/test_spoken.py): a parsing mistake should not
+cost a phone call to find.
+
 ## Run it
 
 ```powershell
@@ -235,10 +315,14 @@ padel_cx/
 data/club.json    courts, coaches, clinics, prices, FAQ - edit freely, no code change
 tests/
   test_booking_flow.py  27 checks over the booking engine
-  test_invariants.py    34 checks: concurrency, idempotency, what the player agreed to
-  test_eval_harness.py  24 checks over the eval harness itself
+  test_invariants.py    36 checks: concurrency, idempotency, what the player agreed to
+  test_eval_harness.py  26 checks over the eval harness itself
+  test_spoken.py        23 checks over the voice suite's ears, offline
   evals/                eval set, runner, and a report that says why a case failed
-  voice/                a real phone call per run: live session, audio, what was heard
+  voice/                a real phone call per run: live session, audio, timings
+    live_driver.py      speaks turns into one live session; times silence and speech
+    spoken.py           reads a transcript the way the caller would
+    test_voice_gate.py  the gate, the read-back, the digits, the reference, the budget
 check_setup.py    verifies ADK, the key, the models, one live call
 ```
 
@@ -269,9 +353,10 @@ remembered in session state after the first booking.
 
 Deliberately not done yet, in the order I would do them: a Twilio bridge onto
 `/run_live` so it answers a real phone number (the live path itself is tested,
-but no telephony carries it); synthesised caller audio in the voice suite, so
-transcription of spoken digits is exercised rather than assumed; deployment to
-Cloud Run;
+but no telephony carries it) — and with it the only latency worth chasing, the
+4.2 s of session setup on a call's first turn, which can happen while the phone
+rings; synthesised caller audio in the voice suite, so transcription of spoken
+digits is exercised rather than assumed; deployment to Cloud Run;
 OpenTelemetry traces and the operational metrics that matter for a voice line
 (containment, completion, turns-to-book); and PII hygiene — phone numbers are
 stored and logged in the clear.

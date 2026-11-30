@@ -129,6 +129,27 @@ def _who(args: dict[str, Any]) -> str:
     return f", for {name}" if name else ""
 
 
+def _court_for(args: dict[str, Any], minutes: int) -> dict[str, Any]:
+    """The court this booking will take, so the read-back can name and price it.
+
+    A court the player named is theirs. Otherwise the club hands them the
+    cheapest one free at that hour, and the read-back has to quote *that*
+    court: the player is agreeing to a price, and "the cheapest free court"
+    with no number is not a price.
+    """
+    court_id = str(args.get("court_id") or "")
+    if court_id:
+        return store.find_court(court_id)
+    # No surface filter here, deliberately: no write tool takes one, so asking
+    # for one would quote a court the booking would not have picked.
+    day = store.parse_date(str(args.get("date_text", "")))
+    start = store.parse_time(str(args.get("time_text", "")))
+    court = store.cheapest_free_court(day, start, minutes)
+    # Nothing free: the write is about to fail anyway, so quote the cheapest
+    # court the club has rather than let the read-back blow up mid-call.
+    return court or min(store.courts(), key=lambda c: c["price_per_hour"])
+
+
 def _read_back(tool_name: str, args: dict[str, Any]) -> str:
     """The sentence the agent must say before the write is allowed."""
     currency = store.settings()["currency"]
@@ -166,21 +187,14 @@ def _read_back(tool_name: str, args: dict[str, Any]) -> str:
         if tool_name == "book_private_training":
             coach = store.find_coach(str(args.get("coach_name", "")))
             lesson = coach["price_per_hour"] * minutes / 60
-            # the lesson takes the cheapest court that is actually free, so the
-            # quote has to price that court, not the cheapest on the price list
-            when = store.parse_date(str(args.get("date_text", "")))
-            free = store.free_courts(when, store.parse_time(str(args.get("time_text", ""))), minutes, "")
-            court = min(free or store.courts(), key=lambda c: c["price_per_hour"])
-            total = lesson + store.price_for(court, minutes)
+            total = lesson + store.price_for(_court_for(args, minutes), minutes)
             return (f"a {minutes}-minute lesson with {coach['name']} on {day} at {start}, "
                     f"{total:g} {currency} including the court{who}")
 
-        court_id = str(args.get("court_id") or "")
-        court = store.find_court(court_id) if court_id else None
-        where = court["name"] if court else "the cheapest free court"
-        price = store.price_for(court, minutes) if court else None
-        cost = f", {price:g} {currency}" if price is not None else ""
-        return f"{where} on {day} at {start} for {minutes} minutes{cost}{who}"
+        court = _court_for(args, minutes)
+        price = store.price_for(court, minutes)
+        return (f"{court['name']} on {day} at {start} for {minutes} minutes, "
+                f"{price:g} {currency}{who}")
     except Exception:  # noqa: BLE001 - never let the read-back crash a call
         return "this booking"
 

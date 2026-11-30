@@ -419,6 +419,21 @@ def price_for(court: dict[str, Any], minutes: int) -> float:
     return round(court["price_per_hour"] * minutes / 60, 2)
 
 
+def cheapest_free_court(day: date, start: time, minutes: int,
+                        surface: str = "") -> dict[str, Any] | None:
+    """The court the club gives a player who does not ask for one.
+
+    Both the quote the player agrees to and the booking that gets written have
+    to mean the same court. When they came from two copies of "cheapest free
+    court", a court freed or taken between the two calls would quote one price
+    and charge another, so both ask this.
+
+    None when nothing is free at that hour; the caller decides what to say.
+    """
+    free = free_courts(day, start, minutes, surface)
+    return min(free, key=lambda c: c["price_per_hour"]) if free else None
+
+
 def clinic_dates(clinic: dict[str, Any], weeks: int = 4) -> list[date]:
     target = WEEKDAYS.index(clinic["weekday"])
     ref = today()

@@ -2,14 +2,17 @@
 
 The text evals talk to the agent through ``run_async``. Voice is a different
 code path: a bidirectional socket, audio out, transcription back, and an
-invocation lifecycle of its own. The confirmation gate counts turns using
-``before_agent_callback``, so "does that callback fire once per spoken turn?"
-is not a question the text suite can answer - and the whole no-booking-without-
-a-yes guarantee rests on it.
+invocation lifecycle of its own - the whole call is one invocation. The
+confirmation gate has to know whether the player has spoken since the
+read-back, and that is not a question the text suite can answer, while the
+whole no-booking-without-a-yes guarantee rests on it.
 
 This driver opens one live session, speaks the caller's turns into it, and
-returns a transcript: per turn, the tools the agent called, what it said aloud
-(from the model's own output transcription), and how much audio came back.
+returns a transcript: per turn, the tools the agent called and when, what it
+said aloud (from the model's own output transcription), how much audio came
+back, how long the caller sat in silence first, and how long the answer takes
+to say. The last two matter because a single turn-duration number runs them
+together, and only one of them is anyone waiting.
 
 Caller turns are sent as text on the live queue rather than as synthesised
 speech. That still exercises the live model, the live invocation lifecycle,
@@ -23,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -41,6 +45,11 @@ from google.genai import types  # noqa: E402
 
 #: A live turn can stall on a slow model; fail the turn rather than hang a suite.
 TURN_TIMEOUT_SECONDS = 90
+
+#: The live API answers in 24 kHz 16-bit mono PCM, so a byte count is a clock.
+#: It is the only way to tell "the model was slow" from "the answer was long":
+#: both show up as one slow turn, and only the first is a latency problem.
+SPEECH_BYTES_PER_SECOND = 24_000 * 2
 
 
 def _said_once(text: str) -> str:
@@ -77,6 +86,41 @@ class Turn:
     audio_bytes: int = 0
     timed_out: bool = False
 
+    # --- what the caller experiences as waiting ---------------------------
+    #: when the caller stopped speaking, i.e. when their turn went on the wire
+    asked_at: float = 0.0
+    #: when the first byte of audio came back - the length of the silence
+    first_audio_at: float | None = None
+    #: when the turn finished, which is when the caller may speak again
+    done_at: float | None = None
+    #: when each tool call arrived, relative to asked_at
+    tool_at: list[float] = field(default_factory=list)
+
+    @property
+    def to_first_audio(self) -> float | None:
+        """Seconds of silence before the caller heard anything.
+
+        This, not the whole turn, is what a phone line feels. A turn that
+        takes twelve seconds but starts talking after one is a normal
+        conversation; a turn that says nothing for eight seconds sounds like
+        a dropped call, whatever it does afterwards.
+        """
+        if self.first_audio_at is None:
+            return None
+        return self.first_audio_at - self.asked_at
+
+    @property
+    def total(self) -> float | None:
+        """Seconds from the caller's question to the end of the answer."""
+        if self.done_at is None:
+            return None
+        return self.done_at - self.asked_at
+
+    @property
+    def speech_seconds(self) -> float:
+        """How long the answer takes to say out loud."""
+        return self.audio_bytes / SPEECH_BYTES_PER_SECOND
+
     @property
     def spoken(self) -> str:
         """What the caller heard. The transcription is the record; text is a fallback."""
@@ -112,6 +156,7 @@ async def speak(turns: list[str], model: str = "") -> list[Turn]:
         for line in turns:
             turn = Turn(said=line)
             transcript.append(turn)
+            turn.asked_at = time.perf_counter()
             queue.send_content(types.Content(role="user", parts=[types.Part(text=line)]))
             try:
                 await asyncio.wait_for(_collect(stream, turn), timeout=TURN_TIMEOUT_SECONDS)
@@ -130,6 +175,7 @@ async def _collect(stream, turn: Turn) -> None:
         for call in event.get_function_calls() or []:
             turn.tools.append(call.name)
             turn.tool_args.append(dict(call.args or {}))
+            turn.tool_at.append(time.perf_counter() - turn.asked_at)
 
         for answer in event.get_function_responses() or []:
             body = answer.response if isinstance(answer.response, dict) else {}
@@ -148,6 +194,8 @@ async def _collect(stream, turn: Turn) -> None:
 
         for part in ((event.content.parts if event.content else None) or []):
             if part.inline_data and part.inline_data.data:
+                if turn.first_audio_at is None:
+                    turn.first_audio_at = time.perf_counter()
                 turn.audio_bytes += len(part.inline_data.data)
             # A live model may also send the same sentence as text. Keep it
             # apart from the transcription so the two are never concatenated.
@@ -155,6 +203,7 @@ async def _collect(stream, turn: Turn) -> None:
                 turn.written += part.text
 
         if event.turn_complete:
+            turn.done_at = time.perf_counter()
             return
 
 
@@ -170,6 +219,12 @@ def print_transcript(transcript: list[Turn]) -> None:
         print(f"    said  : {turn.spoken.strip()[:300] or '(nothing transcribed)'}")
         print(f"    audio : {turn.audio_bytes} bytes, {len(turn.chunks)} transcript chunk(s)"
               + ("  TIMED OUT" if turn.timed_out else ""))
+        silence = "never" if turn.to_first_audio is None else f"{turn.to_first_audio:.2f}s"
+        whole = "-" if turn.total is None else f"{turn.total:.2f}s"
+        tools = ", ".join(f"{name} at {at:.2f}s"
+                          for name, at in zip(turn.tools, turn.tool_at)) or "no tools"
+        print(f"    timing: {silence} silence, {turn.speech_seconds:.1f}s of speech, "
+              f"whole turn {whole} ({tools})")
 
 
 if __name__ == "__main__":

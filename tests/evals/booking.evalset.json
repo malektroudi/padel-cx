@@ -322,7 +322,7 @@
           "user_content": {
             "parts": [
               {
-                "text": "Is Court 1 free tomorrow at six in the evening?"
+                "text": "Is Court 2 free tomorrow at six in the evening?"
               }
             ],
             "role": "user"
@@ -330,7 +330,7 @@
           "final_response": {
             "parts": [
               {
-                "text": "Yes, Court 1 is free tomorrow at 18:00."
+                "text": "Yes, Court 2 is free tomorrow at 18:00."
               }
             ],
             "role": "model"
@@ -365,7 +365,7 @@
           "final_response": {
             "parts": [
               {
-                "text": "So that's Court 1 tomorrow at 18:00 for ninety minutes, 60 dinars. Shall I confirm it?"
+                "text": "So that's Court 2 - Panoramic tomorrow at 18:00 for ninety minutes, 60 dinars. Shall I confirm it?"
               }
             ],
             "role": "model"
@@ -377,7 +377,7 @@
                   "date_text": "tomorrow",
                   "time_text": "18:00",
                   "duration_minutes": 90,
-                  "court_id": "C1",
+                  "court_id": "C2",
                   "player_name": "Malek",
                   "phone": "98 111 222",
                   "players": 4
@@ -415,7 +415,7 @@
                   "date_text": "tomorrow",
                   "time_text": "18:00",
                   "duration_minutes": 90,
-                  "court_id": "C1",
+                  "court_id": "C2",
                   "player_name": "Malek",
                   "phone": "98 111 222",
                   "players": 4
@@ -448,7 +448,7 @@
           "final_response": {
             "parts": [
               {
-                "text": "That would be a court tomorrow at 08:30 for ninety minutes. Shall I confirm?"
+                "text": "That would be Court 4 - Garden tomorrow at 08:30 for 90 minutes, 45 dinars. Shall I confirm?"
               }
             ],
             "role": "model"
@@ -518,7 +518,7 @@
           "final_response": {
             "parts": [
               {
-                "text": "That's a court tomorrow at 09:00 for ninety minutes. Shall I confirm?"
+                "text": "That's Court 4 - Garden tomorrow at 09:00 for 90 minutes, 45 dinars. Shall I confirm?"
               }
             ],
             "role": "model"
@@ -556,7 +556,7 @@
           "final_response": {
             "parts": [
               {
-                "text": "That's a court tomorrow at 10:00 for ninety minutes instead. Shall I confirm that?"
+                "text": "That's Court 4 - Garden tomorrow at 10:00 for 90 minutes, 45 dinars instead. Shall I confirm that?"
               }
             ],
             "role": "model"

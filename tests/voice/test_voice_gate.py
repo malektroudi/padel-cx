@@ -5,9 +5,15 @@ live bidirectional session against a real model, so it is a separate suite that
 is not in CI and costs quota each run.
 
 It is here because the guarantee depends on something only the live path can
-answer. The gate counts turns with ``before_agent_callback``; if that callback
-does not fire once per spoken turn, a proposal is either never confirmable or
-confirmable forever, and the text evals would not notice either way.
+answer. The gate has to know whether the player has spoken since the read-back.
+Get that wrong and a proposal is either never confirmable or confirmable
+forever, and the text evals will not notice either way - they did not notice
+for weeks, while the agent could not book anything at all by phone.
+
+It also times the call the way a caller experiences it: the silence before the
+first audio byte, and how long the agent then talks for. Those two are what
+ADK's single turn-duration number runs together, and only one of them is a
+caller waiting.
 
 Run:  .venv/Scripts/python.exe tests/voice/test_voice_gate.py
 """
@@ -15,7 +21,6 @@ Run:  .venv/Scripts/python.exe tests/voice/test_voice_gate.py
 from __future__ import annotations
 
 import asyncio
-import re
 import os
 import shutil
 import sys
@@ -31,68 +36,23 @@ shutil.copy(ROOT / "data" / "club.json", SANDBOX / "club.json")
 os.environ["PADEL_DATA_DIR"] = str(SANDBOX)
 
 from tests.voice.live_driver import Turn, print_transcript, speak  # noqa: E402
+from tests.voice.spoken import (as_digits, digits_said, numbers_said,  # noqa: E402
+                                spelled_out)
 
 from padel_cx import store  # noqa: E402
 
 CHECKS: list[tuple[bool, str]] = []
+
+#: Longer than this and a caller thinks the line has dropped.
+SILENCE_BUDGET = 8.0
+#: Longer than this in one breath and they cannot get a word in.
+SPEECH_BUDGET = 25.0
 
 
 def check(ok: bool, label: str) -> None:
     CHECKS.append((bool(ok), label))
     print(f"{'PASS' if ok else 'FAIL'}  {label}")
 
-
-SPOKEN_DIGITS = {"zero": "0", "oh": "0", "one": "1", "two": "2", "three": "3", "four": "4",
-                 "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9"}
-
-
-def as_digits(spoken: str) -> str:
-    """The spoken sentence with number words turned back into digits."""
-    words = spoken.lower().replace(",", " ").replace("-", " ").split()
-    return "".join(SPOKEN_DIGITS.get(word, word) for word in words)
-
-
-def spelled_runs(spoken: str) -> list[str]:
-    """The stretches of the sentence that were spelled out character by character.
-
-    "your reference is P, D, L, dash, R, B, Z, X, Z" yields ["PDLRBZXZ"]. A
-    word like "reference" ends a run, so ordinary prose cannot be mistaken for
-    spelling.
-    """
-    runs, current = [], ""
-    for token in re.split(r"[,\s]+", spoken.strip()):
-        word = token.strip(".!?:;").lower()
-        if word in SPOKEN_DIGITS:
-            current += SPOKEN_DIGITS[word]
-        elif len(word) == 1 and word.isalnum():
-            current += word.upper()
-        elif word in ("dash", "hyphen", "-"):
-            continue                      # a separator, not a character
-        else:
-            if current:
-                runs.append(current)
-            current = ""
-    if current:
-        runs.append(current)
-    return runs
-
-
-def spelled_out(characters: str, spoken: str) -> bool:
-    """Was this reference spelled out exactly, with nothing added or dropped?
-
-    A caller writes the reference down as they hear it, so "P D L R A M A B
-    eight" for PDL-RMAB8 is a wrong reference even though every real character
-    appears somewhere in it. The spelled run has to match exactly.
-    """
-    wanted = "".join(c for c in characters.upper() if c.isalnum())
-    return any(wanted in run for run in spelled_runs(spoken))
-
-
-def digits_said(number: str, spoken: str) -> bool:
-    """Were all of these digits spoken in a row, in order?"""
-    wanted = "".join(c for c in number if c.isdigit())
-    heard = "".join(c for c in as_digits(spoken) if c.isdigit())
-    return wanted in heard
 
 
 def bookings() -> list[dict]:
@@ -156,20 +116,45 @@ async def main() -> int:
           f"the read-back says every digit of the phone number: "
           f"{proposal_turn.spoken[-90:]!r}")
 
+    check(int(made[0]["price"]) in numbers_said(proposal_turn.spoken) if made else False,
+          "the player heard the price before agreeing, not only afterwards")
+
     if made:
         last = transcript[-1]
         check(spelled_out(made[0]["reference"], last.spoken),
               f"the reference {made[0]['reference']} was spelled out correctly: "
               f"{last.spoken[-70:]!r}")
-        check(str(int(made[0]["price"])) in as_digits(last.spoken)
-              or f"{made[0]['price']:g}" in last.spoken,
-              f"the price {made[0]['price']:g} was said aloud")
+        check(int(made[0]["price"]) in numbers_said(last.spoken),
+              f"the price {made[0]['price']:g} was said aloud: "
+              f"{sorted(numbers_said(last.spoken))}")
 
     # --- and the gate was satisfied by the player, not by the agent -------
     # One live session is a single invocation, so this only passes because the
     # gate counts the player's utterances rather than invocations.
     check(len(made) == 1 and len(wrote) >= 2,
           "the gate let the confirmed write through on a later spoken turn, not the first")
+
+    # --- the budget a phone call has -------------------------------------
+    # The turn duration the text evals report is almost all speech: 14 seconds
+    # of answer is 13 seconds of talking and one of waiting. What a caller
+    # feels is the silence before the first audio, so that is what gets a
+    # budget. The ceilings are loose on purpose - this is here to catch a turn
+    # that sounds like a dropped call or a monologue, not to police a second.
+    print()
+    for i, turn in enumerate(transcript, 1):
+        silence = "never" if turn.to_first_audio is None else f"{turn.to_first_audio:5.2f}s"
+        print(f"  turn {i}: {silence} of silence, then {turn.speech_seconds:5.1f}s "
+              f"of speech  (whole turn {turn.total or 0:.1f}s)")
+
+    waits = [t.to_first_audio for t in transcript]
+    check(all(w is not None for w in waits),
+          "the caller heard something back on every turn")
+    check(all(w is not None and w <= SILENCE_BUDGET for w in waits),
+          f"no turn left the caller in silence for more than {SILENCE_BUDGET:g}s "
+          f"(worst {max((w for w in waits if w is not None), default=0):.2f}s)")
+    check(all(t.speech_seconds <= SPEECH_BUDGET for t in transcript),
+          f"no turn talked for more than {SPEECH_BUDGET:g}s without stopping "
+          f"(longest {max(t.speech_seconds for t in transcript):.1f}s)")
 
     failed = [label for ok, label in CHECKS if not ok]
     print(f"\n{len(CHECKS) - len(failed)}/{len(CHECKS)} checks passed")

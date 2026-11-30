@@ -273,6 +273,30 @@ def main() -> int:
     check(f"{expected:g}" in quoted["read_back"],
           "the lesson quote prices the only free court, not the cheapest on the list")
 
+    # --- the quote is the court the player will actually be charged for ----
+
+    # Every court but `dearest` is booked at 10:00 by the block above, so "the
+    # cheapest free court" is the most expensive court in the club. A read-back
+    # that priced the price list rather than the hour would quote the cheapest
+    # and charge the dearest; one that named no court and no price at all -
+    # which is what it did before - would have the player agree to a number
+    # nobody had said out loud.
+    wanted = dict(date_text="tomorrow", time_text="10:00", duration_minutes=60,
+                  court_id="", player_name="Lina", phone="97222333", players=2)
+    talk = FakeContext("price-1").says("a court at ten please")
+    held = guardrails.require_confirmation(FakeTool("book_court"), wanted, talk)
+    check(held["status"] == "confirmation_required"
+          and dearest["name"] in held["read_back"],
+          "a court read-back names the court the club will actually give")
+
+    currency = store.settings()["currency"]
+    charged = tools.book_court("tomorrow", "10:00", 60, "", "Lina", "97222333", 2, talk)
+    paid = charged.get("booking", {}).get("price")
+    check(charged["status"] == "success" and paid is not None
+          and f"{paid:g} {currency}" in held["read_back"],
+          f"the price in the read-back is the price that gets charged "
+          f"({paid} vs {held['read_back']!r})")
+
     # --- club policy lives in one place -----------------------------------
 
     from padel_cx.agent import build_instruction

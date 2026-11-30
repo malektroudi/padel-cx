@@ -5,6 +5,12 @@ case failed, what the agent was expected to call, what it called instead, and
 what it said. It also reports turn latency, which ADK records per invocation
 (total, model, tools).
 
+Read that latency for what it is: time to a *finished* answer. It is dominated
+by how long the answer is, not by how long the agent made anyone wait - a turn
+of fourteen seconds measured here is roughly one second of silence and then
+thirteen seconds of speech. The number a phone call lives or dies on is the
+silence before the first audio, and only the voice suite can measure that.
+
 It distinguishes two things `adk eval` reports as one. A case that produced
 invocations and missed a threshold FAILED: the agent behaved wrongly. A case
 that produced no invocations at all was never scored - on a free-tier key that
@@ -233,8 +239,10 @@ def main() -> int:
         slow = sum(1 for d in ordered if d > 10)
         print(f"turn latency: p50 {statistics.median(ordered):.2f}s  p95 {p95:.2f}s  "
               f"(model {statistics.median(model_times):.2f}s median) over {len(ordered)} turns")
-        print(f"note: {slow} of {len(ordered)} turns took over 10s - a slow model "
-              f"response, or 429 backoff when the quota bites. p50 is the typical turn.")
+        print(f"note: {slow} of {len(ordered)} turns took over 10s. This is the whole "
+              f"turn, which is mostly the length of the answer: on the voice path the "
+              f"same turn is about a second of waiting and then ten of talking. For "
+              f"what a caller actually feels, see tests/voice.")
     if tokens:
         print(f"cost per case-run: {statistics.median(tokens):.0f} tokens median, "
               f"{statistics.median(calls):.1f} model calls "

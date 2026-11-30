@@ -16,6 +16,8 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
+import shutil
 import sys
 import tempfile
 from pathlib import Path
@@ -200,6 +202,44 @@ def main() -> int:
               "a case that failed on the answer alone still prints what the agent said")
         check("the answer is what failed" in shown,
               "the report says the tools were right and the answer was not")
+
+    # --- the evalset must not assume a court a clinic has taken -----------
+
+    # "Tomorrow" is a different weekday on every run, and the club's clinics
+    # move with it. A case that names a court it believes is free is wrong one
+    # day in seven, and the only symptom is a reference answer that stops
+    # matching: the agent looks broken when it is the suite that rotted. It has
+    # happened - a case named Court 1 at 18:00, the Tuesday clinic takes Court 1
+    # at 19:00, and a 90-minute booking at 18:00 runs straight into it.
+    #
+    # So the committed evalset gets checked against the engine here, offline,
+    # on whatever day CI happens to run.
+    sandbox = Path(tempfile.mkdtemp(prefix="padel-evalset-check-"))
+    shutil.copy(ROOT / "data" / "club.json", sandbox / "club.json")
+    os.environ["PADEL_DATA_DIR"] = str(sandbox)
+    from padel_cx import store
+
+    evalset = json.loads((ROOT / "tests" / "evals" / "booking.evalset.json")
+                         .read_text(encoding="utf-8"))
+    named = [
+        (case["eval_id"], args["court_id"], args.get("date_text") or "tomorrow",
+         args["time_text"], int(args.get("duration_minutes") or 90))
+        for case in evalset["eval_cases"]
+        for invocation in case["conversation"]
+        for use in (invocation.get("intermediate_data") or {}).get("tool_uses") or []
+        for args in [use.get("args") or {}]
+        if use["name"] == "book_court" and args.get("court_id")
+    ]
+    check(bool(named),
+          "the evalset still names a specific court somewhere, so this has "
+          "something to check")
+
+    busy = [f"{court} at {when} in {eval_id}" for eval_id, court, day, when, minutes in named
+            if not store.court_is_free(court, store.parse_date(day),
+                                       store.parse_time(when), minutes)]
+    check(not busy,
+          "every court the evalset books is free at the hour it books it"
+          + (f" - taken today: {'; '.join(busy)}" if busy else ""))
 
     failures = [label for ok, label in CHECKS if not ok]
     print(f"\n{len(CHECKS) - len(failures)}/{len(CHECKS)} checks passed")

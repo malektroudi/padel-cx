@@ -223,10 +223,9 @@ def book_court(date_text: str, time_text: str, duration_minutes: int, court_id: 
             if not store.court_is_free(court["id"], day, start, minutes):
                 return {"status": "unavailable", "summary": f"{court['name']} was just taken for that slot."}
         else:
-            free = store.free_courts(day, start, minutes, "")
-            if not free:
+            court = store.cheapest_free_court(day, start, minutes, "")
+            if court is None:
                 return {"status": "unavailable", "summary": f"No court is free on {store.spoken_date(day)} at {store.hhmm(start)}."}
-            court = min(free, key=lambda c: c["price_per_hour"])
 
         price = store.price_for(court, minutes)
         fields = {
