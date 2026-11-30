@@ -9,6 +9,7 @@ import os
 import shutil
 import sys
 import tempfile
+from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -38,25 +39,37 @@ def main() -> int:
     ctx = FakeContext()
     day = "tomorrow"
 
+    # A recurring clinic sits on a different court each weekday, so naming an
+    # hour here makes the suite pass on a Thursday and fail on a Tuesday. Ask
+    # the club for a slot where every indoor court is free instead.
+    when = store.parse_date(day)
+    indoor = [c for c in store.courts() if c["surface"] == "indoor"]
+    slot = next(s for s in store.slot_range(when, 90)
+                if not store.is_past(when, s)
+                and len(store.free_courts(when, s, 90, "indoor")) == len(indoor))
+    hour = store.hhmm(slot)
+    half_past = (datetime.combine(when, slot) + timedelta(minutes=30)).strftime("%H:%M")
+
     info = tools.get_club_info("cancellation policy")
     check("12 hours" in info["summary"], "club info answers the cancellation policy")
 
-    free = tools.check_court_availability(day, "19:00", 90, "indoor")
-    check(free["status"] == "success" and len(free["courts"]) == 3, "three indoor courts free tomorrow 19:00")
+    free = tools.check_court_availability(day, hour, 90, "indoor")
+    check(free["status"] == "success" and len(free["courts"]) == len(indoor),
+          f"every indoor court is free tomorrow at {hour}")
 
-    first = tools.book_court(day, "19:00", 90, "C1", "Malek", "+21698111222", 4, ctx)
+    first = tools.book_court(day, hour, 90, "C1", "Malek", "+21698111222", 4, ctx)
     check(first["status"] == "success", "court booking confirmed")
     check(first["booking"]["price"] == 60, "90 minutes on a 40/hour court costs 60")
     check(ctx.state.get("player_name") == "Malek", "caller name remembered in session state")
     reference = first["booking"]["reference"]
 
-    again = tools.book_court(day, "19:30", 90, "C1", "Other", "+216999", 4, ctx)
+    again = tools.book_court(day, half_past, 90, "C1", "Other", "+216999", 4, ctx)
     check(again["status"] == "unavailable", "overlapping booking on the same court is refused")
 
     moved = tools.reschedule_booking(reference, day, "21:00", ctx)
     check(moved["status"] == "success" and moved["booking"]["start_time"] == "21:00", "booking moved to 21:00")
 
-    retry = tools.book_court(day, "19:00", 90, "C1", "Other", "+216999", 4, ctx)
+    retry = tools.book_court(day, hour, 90, "C1", "Other", "+216999", 4, ctx)
     check(retry["status"] == "success", "the freed 19:00 slot can be booked again")
 
     bad_time = tools.book_court(day, "22:30", 90, "C1", "Malek", "+21698111222", 4, ctx)
@@ -65,7 +78,7 @@ def main() -> int:
     past = tools.check_court_availability("2020-01-01", "19:00", 90, "")
     check(past["status"] == "error", "a date in the past is refused")
 
-    bad_duration = tools.check_court_availability(day, "19:00", 45, "")
+    bad_duration = tools.check_court_availability(day, hour, 45, "")
     check(bad_duration["status"] == "error", "45 minutes is not a bookable duration")
 
     coaches = tools.list_coaches("competition")

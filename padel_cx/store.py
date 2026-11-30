@@ -495,6 +495,17 @@ def create_booking(fields: dict[str, Any], resources: list[str]) -> tuple[str, d
         return "created", _insert(conn, fields, key, resources)
 
 
+def cancellation_is_late(booking: dict[str, Any]) -> bool:
+    """True when cancelling this booking falls inside the charged window.
+
+    One definition, used both by the cancellation itself and by the sentence
+    the player hears before they agree to it - so the warning and the charge
+    can never disagree.
+    """
+    starts_at = datetime.combine(parse_date(booking["date"]), parse_time(booking["start_time"]))
+    return starts_at - datetime.now() < timedelta(hours=settings()["cancellation_hours"])
+
+
 def cancel_booking_row(reference: str) -> dict[str, Any]:
     """Cancel, free the slots, and release the idempotency key for a future rebooking."""
     with writing() as conn:
@@ -503,8 +514,7 @@ def cancel_booking_row(reference: str) -> dict[str, Any]:
             raise BookingError(f"No booking found with reference {reference.strip().upper()}.")
         if row["status"] != "confirmed":
             raise BookingError(f"{row['reference']} is already {row['status']}.")
-        starts_at = datetime.combine(parse_date(row["date"]), parse_time(row["start_time"]))
-        late = starts_at - datetime.now() < timedelta(hours=settings()["cancellation_hours"])
+        late = cancellation_is_late(dict(row))
         conn.execute(
             """UPDATE bookings SET status = 'cancelled', cancelled_at = ?, charged = ?, idem_key = NULL
                 WHERE reference = ?""",

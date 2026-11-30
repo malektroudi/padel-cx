@@ -17,7 +17,7 @@ from google.adk.agents import Agent, LlmAgent
 from google.adk.agents.readonly_context import ReadonlyContext
 
 from . import store
-from .guardrails import require_confirmation
+from .guardrails import count_turn, require_confirmation
 from .tools import ALL_TOOLS
 
 # The agent keeps ``model`` empty and sets the class defaults instead: ADK then
@@ -113,5 +113,6 @@ root_agent = Agent(
     instruction=build_instruction,
     tools=ALL_TOOLS,
     # Writes are gated in code, not only in the instruction above.
+    before_agent_callback=count_turn,
     before_tool_callback=require_confirmation,
 )

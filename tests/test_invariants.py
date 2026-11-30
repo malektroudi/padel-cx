@@ -15,6 +15,7 @@ import shutil
 import sys
 import tempfile
 import threading
+from datetime import datetime, timedelta
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -131,14 +132,16 @@ def main() -> int:
 
     reworded = FakeContext("inv-3")
     reworded.state["pending_write"] = {
-        "fingerprint": guardrails.fingerprint("book_court", args), "invocation_id": "inv-2"}
+        "fingerprint": guardrails.fingerprint("book_court", args), "invocation_id": "inv-2",
+        "turn": 0}
     restated = dict(args, date_text=store.parse_date("tomorrow").isoformat(), time_text="6pm")
     check(guardrails.require_confirmation(FakeTool("book_court"), restated, reworded) is None,
           "rewording the same slot ('tomorrow 6pm' -> an ISO date) does not force a second ask")
 
     switched = FakeContext("inv-4")
     switched.state["pending_write"] = {
-        "fingerprint": guardrails.fingerprint("book_court", args), "invocation_id": "inv-2"}
+        "fingerprint": guardrails.fingerprint("book_court", args), "invocation_id": "inv-2",
+        "turn": 0}
     check(guardrails.require_confirmation(FakeTool("book_court"), dict(args, court_id="C4"), switched) is not None,
           "swapping the court after the read-back needs a fresh confirmation")
 
@@ -148,10 +151,97 @@ def main() -> int:
     check(guardrails.require_confirmation(FakeTool("cancel_booking"), {"reference": "PDL-ZZZZZ"}, free) is not None,
           "cancelling is gated too")
 
-    # the gate is a callback, so the tool itself still writes when called directly
+    # The gate is a callback, so the tool itself still writes when called
+    # directly. Ask the club for a slot it says is free rather than naming one:
+    # a clinic sits on a different court each weekday, so a hard-coded slot
+    # makes this check pass or fail depending on the day it runs.
+    day = store.parse_date("tomorrow")
+    start = next(s for s in store.slot_range(day, 90)
+                 if not store.is_past(day, s) and store.free_courts(day, s, 90, ""))
+    court = store.free_courts(day, start, 90, "")[0]
     before = len(store.active_bookings())
-    tools.book_court("tomorrow", "18:00", 90, "C1", "Malek", "98111222", 4, FakeContext())
+    tools.book_court("tomorrow", store.hhmm(start), 90, court["id"], "Malek", "98111222", 4,
+                     FakeContext())
     check(len(store.active_bookings()) == before + 1, "the tool under the gate still works when it is let through")
+
+    # --- what the player agreed to is what gets written --------------------
+
+    def answered_next_turn(tool_name, proposal, confirmation=None):
+        """Propose in one turn, answer in the next, the way a call really goes."""
+        talk = FakeContext("ask-1")
+        guardrails.count_turn(talk)
+        guardrails.require_confirmation(FakeTool(tool_name), proposal, talk)
+        talk.invocation_id = "ask-2"
+        guardrails.count_turn(talk)
+        return guardrails.require_confirmation(FakeTool(tool_name), confirmation or proposal, talk)
+
+    booking = dict(date_text="tomorrow", time_text="18:00", duration_minutes=90, court_id="C1",
+                   player_name="Malek", phone="98 111 222", players=4)
+
+    check(answered_next_turn("book_court", booking) is None,
+          "a yes in the very next turn books, as it should")
+    check(answered_next_turn("book_court", booking, dict(booking, phone="98111222")) is None,
+          "the same number written without spaces is the same number")
+    check(answered_next_turn("book_court", booking, dict(booking, phone="20 999 888")) is not None,
+          "a phone number that changed after the read-back needs a fresh yes")
+    check(answered_next_turn("book_court", booking, dict(booking, player_name="Someone Else")) is not None,
+          "a name that changed after the read-back needs a fresh yes")
+    check(answered_next_turn("book_court", booking, dict(booking, players=2)) is not None,
+          "a changed player count needs a fresh yes")
+
+    clinic = store.clinics()[0]
+    seats = dict(session_id=clinic["id"], date_text="next " + clinic["weekday"],
+                 player_name="Malek", phone="98111222", players=2)
+    check(answered_next_turn("book_group_session", seats, dict(seats, players=4)) is not None,
+          "more seats than the price covered needs a fresh yes")
+
+    # --- a proposal is answered now, or asked again ------------------------
+
+    stale = FakeContext("stale-1")
+    guardrails.count_turn(stale)
+    guardrails.require_confirmation(FakeTool("book_court"), booking, stale)
+    for turn in range(2, 7):
+        stale.invocation_id = f"stale-{turn}"
+        guardrails.count_turn(stale)          # the player said no; the call went on
+    check(guardrails.require_confirmation(FakeTool("book_court"), booking, stale) is not None,
+          "a proposal the player moved on from cannot be written five turns later")
+
+    # --- the read-back carries what the player needs to hear ---------------
+
+    said = guardrails.require_confirmation(FakeTool("book_court"), booking, FakeContext("rb-1"))
+    check("98 111 222" in said["read_back"] and "Malek" in said["read_back"],
+          "the read-back says the name and the number back, digit by digit")
+
+    soon = datetime.now() + timedelta(hours=2)
+    late_fields = court_fields(soon.date().isoformat(), soon.strftime("%H:00"), "98111222")
+    late_fields["court_id"] = "C5"
+    _, late_booking = store.create_booking(late_fields, ["C5"])
+    warned = guardrails.require_confirmation(
+        FakeTool("cancel_booking"), {"reference": late_booking["reference"]}, FakeContext("rb-2"))
+    check("charged in full" in warned["read_back"],
+          "cancelling inside the window warns about the charge before the yes")
+    check(store.cancellation_is_late(late_booking),
+          "and the store agrees it is late, so warning and charge cannot drift apart")
+
+    # --- a quote prices the court the lesson will actually use -------------
+
+    coach = store.coaches()[0]
+    day = store.parse_date("tomorrow")
+    dearest = max(store.courts(), key=lambda c: c["price_per_hour"])
+    for court in store.courts():
+        if court["id"] == dearest["id"]:
+            continue
+        blocker = court_fields(day.isoformat(), "10:00", "00000000")
+        blocker["court_id"] = court["id"]
+        blocker["duration_minutes"] = 60
+        store.create_booking(blocker, [court["id"]])
+    lesson = dict(date_text="tomorrow", time_text="10:00", duration_minutes=60,
+                  coach_name=coach["name"], player_name="Malek", phone="98111222",
+                  level="beginner", players=1)
+    quoted = guardrails.require_confirmation(FakeTool("book_private_training"), lesson, FakeContext("q-1"))
+    expected = coach["price_per_hour"] + store.price_for(dearest, 60)
+    check(f"{expected:g}" in quoted["read_back"],
+          "the lesson quote prices the only free court, not the cheapest on the list")
 
     failed = [label for ok, label in CHECKS if not ok]
     print(f"\n{len(CHECKS) - len(failed)}/{len(CHECKS)} checks passed")

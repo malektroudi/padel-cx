@@ -17,9 +17,9 @@ conversation behaves.
 | | |
 | --- | --- |
 | Eval suite (needs a key) | **51 / 51 case-runs** — 17 cases × 3 runs on `gemini-3.5-flash-lite`, none unscored |
-| Invariants (no key, no LLM) | **18 / 18** — concurrency, idempotency, the write gate |
+| Invariants (no key, no LLM) | **29 / 29** — concurrency, idempotency, and what the player agreed to |
 | Booking engine (no key, no LLM) | **27 / 27** — availability, pricing, policy, errors |
-| Eval harness (no key, no LLM) | **18 / 18** — chunking, quota classification, unscored vs failed |
+| Eval harness (no key, no LLM) | **24 / 24** — chunking, quota classification, unscored vs failed |
 | Turn latency, text mode | **p50 2.2 s** per turn (model 1.8 s median) over 69 turns; 13 of them took over 10 s |
 | Every push | the three offline suites run in [CI](.github/workflows/checks.yml) — the eval suite needs a key, see below |
 
@@ -64,14 +64,34 @@ that intercepts every write. The first call never reaches the tool — it comes
 back as `confirmation_required` with a read-back sentence the agent must say.
 The same call is let through only when two conditions hold:
 
-* the **fingerprint matches** what was proposed, so the court, the time or the
-  duration cannot change between the read-back and the write; and
-* it arrives in a **later invocation**, so the model cannot propose and confirm
-  inside one turn without the player ever speaking.
+* the **fingerprint matches** what was proposed — the court, the time, the
+  duration, the number of players, and **the name and phone number the booking
+  will carry** are all part of it; and
+* it arrives in the **very next turn**, so the model can neither propose and
+  confirm inside one turn without the player speaking, nor write five turns
+  later something the player already refused.
 
 The fingerprint is semantic, not textual: `"tomorrow"` and `"2026-11-28"`,
-`"6pm"` and `"18:00"` resolve to the same key, so rewording does not force a
-second ask, while swapping C1 for C4 does. Read-only tools are never gated.
+`"6pm"` and `"18:00"`, `"98 111 222"` and `"98111222"` each resolve to the same
+key, so rewording does not force a second ask, while swapping C1 for C4 does.
+Read-only tools are never gated.
+
+Both of those rules exist because the first version did not have them. Five
+holes came out of an afternoon spent trying to break the gate rather than use
+it, and each one is now a check in
+[`tests/test_invariants.py`](tests/test_invariants.py):
+
+| what I tried | what used to happen |
+| --- | --- |
+| Read back one phone number, write another | written, silently — the worst one, because voice transcription mangles digits |
+| Read back a price for 2 clinic seats, write 4 | written at the quoted price |
+| Propose, player says **no**, call again 5 turns later | written — "a later turn" was being read as consent |
+| Cancel a booking inside the charged window | confirmed without ever saying it would be charged |
+| Quote a lesson price with the cheap court busy | quoted 100 TND, charged 115 |
+
+The read-back now says the name and the number back grouped for speech
+(`98 111 222`), names the charge before a cancellation is confirmed, and prices
+the court the lesson will actually use.
 
 The price in the read-back is computed by that callback, not by the model. The
 agent is told that proposing a booking *is* calling the tool — it never quotes a
