@@ -720,17 +720,7 @@
             "role": "model"
           },
           "intermediate_data": {
-            "tool_uses": [
-              {
-                "args": {
-                  "date_text": "tomorrow",
-                  "time_text": "10:00",
-                  "duration_minutes": 45,
-                  "surface": ""
-                },
-                "name": "check_court_availability"
-              }
-            ],
+            "tool_uses": [],
             "tool_responses": [],
             "intermediate_responses": []
           },

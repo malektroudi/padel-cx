@@ -13,9 +13,14 @@ The tool itself never runs. The same call is allowed through only when:
 * the fingerprint matches what was proposed - so the agent cannot quietly
   change the court, the time, the price, the name or the phone number between
   asking and writing; and
-* it arrives in the very next turn - so the model can neither propose and
-  confirm inside one turn without the player speaking, nor write something
-  five turns later that the player already refused.
+* the player has spoken exactly once since the read-back - so the model can
+  neither propose and confirm without the player saying anything, nor write
+  something five turns later that the player already refused.
+
+Counting the player's own utterances is the only measure that holds in both
+modes. An earlier version counted invocations, which works in text and is
+meaningless on the phone: a whole live call is a single invocation, so the
+gate could never be satisfied and a voice booking was impossible.
 
 Read-only tools are untouched: availability, prices and club info stay free.
 
@@ -86,22 +91,18 @@ def _normalise(name: str, value: Any) -> str:
     return text
 
 
-def _touch_turn(state: Any, invocation_id: str) -> int:
-    """Count conversational turns, once per invocation.
+def heard_from_player(tool_context: Any) -> int:
+    """How many times the player has spoken in this conversation.
 
-    Called from both the agent callback and this gate, so a turn is counted
-    whether or not the agent reached for a tool in it.
+    Read from the session's own events rather than from any counter of ours.
+    In text mode one message is one user event; in a live call one utterance is
+    one user event. Invocations differ wildly between the two - the entire
+    phone call is one - but what the player said is the same thing in both.
     """
-    if state.get("turn_id") != invocation_id:
-        state["turn"] = int(state.get("turn", 0)) + 1
-        state["turn_id"] = invocation_id
-    return int(state.get("turn", 0))
-
-
-def count_turn(callback_context: Any) -> None:
-    """``before_agent_callback``: advance the counter even on a turn with no tool call."""
-    _touch_turn(callback_context.state, callback_context.invocation_id)
-    return None
+    session = getattr(tool_context, "session", None)
+    events = getattr(session, "events", None) or []
+    return sum(1 for event in events
+               if getattr(event, "author", "") == "user" and not getattr(event, "partial", False))
 
 
 def _spoken_phone(phone: str) -> str:
@@ -186,17 +187,17 @@ def _read_back(tool_name: str, args: dict[str, Any]) -> str:
 
 def require_confirmation(tool: BaseTool, args: dict[str, Any], tool_context: ToolContext) -> dict[str, Any] | None:
     """Block an unconfirmed write. Returning None lets the tool run."""
-    turn = _touch_turn(tool_context.state, tool_context.invocation_id)
     if tool.name not in WRITE_TOOLS:
         return None
 
+    heard = heard_from_player(tool_context)
     key = fingerprint(tool.name, args)
     pending = tool_context.state.get("pending_write") or {}
     same_request = pending.get("fingerprint") == key
-    # The answer to a read-back is the player's *next* turn. Anything later is
-    # a different moment in the conversation - they may have said no, or moved
-    # on - so it needs asking again rather than writing silently.
-    answered_now = turn == int(pending.get("turn", -99)) + 1
+    # The answer to a read-back is the next thing the player says. Nothing said
+    # since means the model is confirming on their behalf; several things said
+    # since means the conversation moved on, and they may well have refused.
+    answered_now = heard == int(pending.get("heard", -99)) + 1
 
     if same_request and answered_now:
         tool_context.state["pending_write"] = None
@@ -206,16 +207,19 @@ def require_confirmation(tool: BaseTool, args: dict[str, Any], tool_context: Too
     tool_context.state["pending_write"] = {
         "fingerprint": key,
         "invocation_id": tool_context.invocation_id,
-        "turn": turn,
+        "heard": heard,
         "tool": tool.name,
         "read_back": _read_back(tool.name, args),
     }
     verb = "cancel" if tool.name == "cancel_booking" else "move" if tool.name == "reschedule_booking" else "book"
     return {
         "status": "confirmation_required",
-        "summary": (f"Not written yet. Say this back to the player and wait for a clear yes: "
-                    f"\"{_read_back(tool.name, args)}\". Call {tool.name} again with the same arguments "
-                    f"only after they agree."),
+        "summary": (f"NOT BOOKED. Nothing has been written and there is no reference. "
+                    f"Do not tell the player it is done. Say this back to them and wait for "
+                    f"a clear yes: \"{_read_back(tool.name, args)}\". Then call {tool.name} "
+                    f"again with the same arguments. If you get this answer a second time, "
+                    f"it is still not booked: say the sentence again, do not invent an "
+                    f"outcome."),
         "read_back": _read_back(tool.name, args),
         "verb": verb,
     }

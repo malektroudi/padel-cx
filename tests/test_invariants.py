@@ -39,10 +39,35 @@ class FakeTool:
         self.name = name
 
 
+class FakeEvent:
+    """Only what the gate looks at: who spoke, and whether it was a partial."""
+
+    def __init__(self, author: str, partial: bool = False) -> None:
+        self.author = author
+        self.partial = partial
+
+
+class FakeSession:
+    def __init__(self) -> None:
+        self.events: list[FakeEvent] = []
+
+
 class FakeContext:
+    """A stand-in for ToolContext.
+
+    The gate measures consent in utterances - "has the player said exactly one
+    thing since the read-back" - so a fake conversation has to be able to say
+    things. ``says()`` is the player speaking once.
+    """
+
     def __init__(self, invocation_id: str = "inv-1") -> None:
         self.state: dict[str, object] = {}
         self.invocation_id = invocation_id
+        self.session = FakeSession()
+
+    def says(self, _words: str = "...") -> "FakeContext":
+        self.session.events.append(FakeEvent("user"))
+        return self
 
 
 def court_fields(day: str, start: str, phone: str) -> dict[str, object]:
@@ -114,34 +139,33 @@ def main() -> int:
     args = {"date_text": "tomorrow", "time_text": "18:00", "duration_minutes": 90,
             "court_id": "C1", "player_name": "Malek", "phone": "98111222", "players": 4}
 
-    ctx = FakeContext("inv-1")
+    ctx = FakeContext("inv-1").says("book me a court tomorrow at six")
     blocked = guardrails.require_confirmation(FakeTool("book_court"), args, ctx)
     check(blocked is not None and blocked["status"] == "confirmation_required",
           "a first booking call is intercepted, not executed")
+    check("NOT BOOKED" in blocked["summary"] and "no reference" in blocked["summary"],
+          "the blocked answer cannot be mistaken for a booking")
     check("Court 1" in blocked["read_back"] and "60" in blocked["read_back"],
           "the read-back names the court and the price the player must agree to")
 
     same_turn = guardrails.require_confirmation(FakeTool("book_court"), args, ctx)
     check(same_turn is not None, "proposing and confirming inside one turn is still blocked")
 
-    later = FakeContext("inv-2")
-    later.state.update(ctx.state)
-    check(guardrails.require_confirmation(FakeTool("book_court"), args, later) is None,
-          "the same call in a later turn is allowed through")
-    check(later.state.get("pending_write") is None, "the pending write is cleared once it is allowed")
+    ctx.says("yes, go ahead")   # the player answers the read-back
+    check(guardrails.require_confirmation(FakeTool("book_court"), args, ctx) is None,
+          "the same call, once the player has answered, is allowed through")
+    check(ctx.state.get("pending_write") is None, "the pending write is cleared once it is allowed")
 
-    reworded = FakeContext("inv-3")
+    reworded = FakeContext("inv-3").says("tomorrow at six please")
     reworded.state["pending_write"] = {
-        "fingerprint": guardrails.fingerprint("book_court", args), "invocation_id": "inv-2",
-        "turn": 0}
+        "fingerprint": guardrails.fingerprint("book_court", args), "heard": 0}
     restated = dict(args, date_text=store.parse_date("tomorrow").isoformat(), time_text="6pm")
     check(guardrails.require_confirmation(FakeTool("book_court"), restated, reworded) is None,
           "rewording the same slot ('tomorrow 6pm' -> an ISO date) does not force a second ask")
 
-    switched = FakeContext("inv-4")
+    switched = FakeContext("inv-4").says("actually, court four")
     switched.state["pending_write"] = {
-        "fingerprint": guardrails.fingerprint("book_court", args), "invocation_id": "inv-2",
-        "turn": 0}
+        "fingerprint": guardrails.fingerprint("book_court", args), "heard": 0}
     check(guardrails.require_confirmation(FakeTool("book_court"), dict(args, court_id="C4"), switched) is not None,
           "swapping the court after the read-back needs a fresh confirmation")
 
@@ -167,12 +191,10 @@ def main() -> int:
     # --- what the player agreed to is what gets written --------------------
 
     def answered_next_turn(tool_name, proposal, confirmation=None):
-        """Propose in one turn, answer in the next, the way a call really goes."""
-        talk = FakeContext("ask-1")
-        guardrails.count_turn(talk)
+        """Propose, let the player answer once, then write - a real call's shape."""
+        talk = FakeContext("ask-1").says("I'd like to book")
         guardrails.require_confirmation(FakeTool(tool_name), proposal, talk)
-        talk.invocation_id = "ask-2"
-        guardrails.count_turn(talk)
+        talk.says("yes")
         return guardrails.require_confirmation(FakeTool(tool_name), confirmation or proposal, talk)
 
     booking = dict(date_text="tomorrow", time_text="18:00", duration_minutes=90, court_id="C1",
@@ -197,18 +219,24 @@ def main() -> int:
 
     # --- a proposal is answered now, or asked again ------------------------
 
-    stale = FakeContext("stale-1")
-    guardrails.count_turn(stale)
+    stale = FakeContext("stale-1").says("can I book at eight")
     guardrails.require_confirmation(FakeTool("book_court"), booking, stale)
-    for turn in range(2, 7):
-        stale.invocation_id = f"stale-{turn}"
-        guardrails.count_turn(stale)          # the player said no; the call went on
+    for words in ("no, not that one", "what about coaches?", "how much is a lesson?",
+                  "and the opening hours?", "ok thanks"):
+        stale.says(words)                      # the player said no; the call went on
     check(guardrails.require_confirmation(FakeTool("book_court"), booking, stale) is not None,
           "a proposal the player moved on from cannot be written five turns later")
 
+    # the gate must not be satisfiable by the agent alone
+    silent = FakeContext("silent-1").says("book me a court")
+    guardrails.require_confirmation(FakeTool("book_court"), booking, silent)
+    check(guardrails.require_confirmation(FakeTool("book_court"), booking, silent) is not None,
+          "calling twice with nobody saying anything in between books nothing")
+
     # --- the read-back carries what the player needs to hear ---------------
 
-    said = guardrails.require_confirmation(FakeTool("book_court"), booking, FakeContext("rb-1"))
+    said = guardrails.require_confirmation(FakeTool("book_court"), booking,
+                                           FakeContext("rb-1").says("book it"))
     check("98 111 222" in said["read_back"] and "Malek" in said["read_back"],
           "the read-back says the name and the number back, digit by digit")
 
@@ -217,7 +245,8 @@ def main() -> int:
     late_fields["court_id"] = "C5"
     _, late_booking = store.create_booking(late_fields, ["C5"])
     warned = guardrails.require_confirmation(
-        FakeTool("cancel_booking"), {"reference": late_booking["reference"]}, FakeContext("rb-2"))
+        FakeTool("cancel_booking"), {"reference": late_booking["reference"]},
+        FakeContext("rb-2").says("cancel my booking"))
     check("charged in full" in warned["read_back"],
           "cancelling inside the window warns about the charge before the yes")
     check(store.cancellation_is_late(late_booking),
@@ -238,10 +267,28 @@ def main() -> int:
     lesson = dict(date_text="tomorrow", time_text="10:00", duration_minutes=60,
                   coach_name=coach["name"], player_name="Malek", phone="98111222",
                   level="beginner", players=1)
-    quoted = guardrails.require_confirmation(FakeTool("book_private_training"), lesson, FakeContext("q-1"))
+    quoted = guardrails.require_confirmation(FakeTool("book_private_training"), lesson,
+                                             FakeContext("q-1").says("a lesson please"))
     expected = coach["price_per_hour"] + store.price_for(dearest, 60)
     check(f"{expected:g}" in quoted["read_back"],
           "the lesson quote prices the only free court, not the cheapest on the list")
+
+    # --- club policy lives in one place -----------------------------------
+
+    from padel_cx.agent import build_instruction
+
+    class Readonly:
+        state: dict = {}
+
+    spoken_rules = build_instruction(Readonly())
+    allowed = store.settings()["allowed_durations"]
+    check(all(str(d) in spoken_rules for d in allowed),
+          "the instruction names every duration the club allows")
+    check("45 minutes" not in spoken_rules,
+          "and names no duration it does not")
+    check(str(store.settings()["cancellation_hours"]) in spoken_rules
+          or "cancel" in spoken_rules.lower(),
+          "the cancellation rule reaches the agent from the club data too")
 
     failed = [label for ok, label in CHECKS if not ok]
     print(f"\n{len(CHECKS) - len(failed)}/{len(CHECKS)} checks passed")

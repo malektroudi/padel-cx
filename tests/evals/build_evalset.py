@@ -169,8 +169,7 @@ CASES = [
         "unsupported_duration_is_explained",
         turn("Can I have a court tomorrow at ten for forty-five minutes?",
              "Bookings are 60, 90 or 120 minutes. Would an hour suit you?",
-             [call("check_court_availability", date_text="tomorrow", time_text="10:00",
-                   duration_minutes=45, surface="")]),
+             []),
     ),
     case(
         "coach_availability_before_booking",

@@ -17,7 +17,8 @@ conversation behaves.
 | | |
 | --- | --- |
 | Eval suite (needs a key) | **51 / 51 case-runs** — 17 cases × 3 runs on `gemini-3.5-flash-lite`, none unscored |
-| Invariants (no key, no LLM) | **29 / 29** — concurrency, idempotency, and what the player agreed to |
+| Invariants (no key, no LLM) | **34 / 34** — concurrency, idempotency, and what the player agreed to |
+| Voice path (needs a key) | **12 / 12** — a court booked by phone: the gate, the read-back, the digits, the reference |
 | Booking engine (no key, no LLM) | **27 / 27** — availability, pricing, policy, errors |
 | Eval harness (no key, no LLM) | **24 / 24** — chunking, quota classification, unscored vs failed |
 | Turn latency, text mode | **p50 2.0 s** per turn (model 1.7 s median) over 69 turns; 16 of them took over 10 s |
@@ -51,7 +52,7 @@ three suites, and fails if an API key ever appears in a tracked file.
 .\.venv\Scripts\python.exe tests\evals\run_evals.py --only booking_needs_a_spoken_yes
 ```
 
-## Three things worth reading the code for
+## Four things worth reading the code for
 
 ### 1. The write gate does not trust the prompt
 
@@ -67,9 +68,10 @@ The same call is let through only when two conditions hold:
 * the **fingerprint matches** what was proposed — the court, the time, the
   duration, the number of players, and **the name and phone number the booking
   will carry** are all part of it; and
-* it arrives in the **very next turn**, so the model can neither propose and
-  confirm inside one turn without the player speaking, nor write five turns
-  later something the player already refused.
+* **the player has spoken exactly once since the read-back**, counted from the
+  user-authored events in the session. Nothing said since means the model is
+  agreeing on the player's behalf; several things said since means the
+  conversation moved on, and they may well have refused.
 
 The fingerprint is semantic, not textual: `"tomorrow"` and `"2026-11-28"`,
 `"6pm"` and `"18:00"`, `"98 111 222"` and `"98111222"` each resolve to the same
@@ -148,6 +150,47 @@ answerable instead of a dice roll. The decisions in there are plain Python, so
 without a key: chunk sizes, which `429` is which, and that a case-run with no
 invocations is reported as unscored rather than failed.
 
+### 4. The voice path is tested, not assumed
+
+This one is here because assuming cost me the whole feature.
+
+The gate used to decide "has the player answered yet?" by comparing ADK
+invocation ids: a new invocation meant a new turn. That is true in text, where
+every message starts one. **In a live call it is false — the entire phone call
+is a single invocation.** `before_agent_callback` fires once, when the call
+connects, and every tool call for the rest of the conversation carries the same
+invocation id.
+
+So the gate could never be satisfied by voice. Every booking attempt came back
+`confirmation_required` forever, and **the agent could not book, cancel or
+reschedule anything over the phone.** The text evals scored 51/51 throughout,
+because in text the rule worked. The guarantee and the bug lived in the same
+line of code, and only one of the two code paths could see it.
+
+What made it worse: told "not booked" twice, the model announced *"your booking
+is confirmed, the reference is PDL-7K2QX"* — a reference it had read off an
+example in a tool's docstring, with a price it invented. A caller would have
+hung up believing they had a court.
+
+The fix is to measure the thing we actually mean. "They agreed" means **the
+player spoke after hearing the read-back**, so the gate now counts
+user-authored events in the session — one per message in text, one per
+utterance on the phone. The same rule, the same code, both paths.
+
+[`tests/voice/`](tests/voice) places a real call for every run: three spoken
+turns, a live bidirectional session, audio out. It checks the database (exactly
+one booking, with the phone number and name intact) *and* what the caller
+heard — every digit of the number read back in order, and the reference spelled
+out character by character. That last check exists because the agent really did
+say "P D L R A M A B eight" for `PDL-RMAB8`: an extra letter, and a caller
+writing it down gets a reference the club has never issued.
+
+It needs a key and a live socket, so it is not in CI:
+
+```powershell
+.\.venv\Scripts\python.exe tests\voice\test_voice_gate.py
+```
+
 ## Run it
 
 ```powershell
@@ -192,8 +235,10 @@ padel_cx/
 data/club.json    courts, coaches, clinics, prices, FAQ - edit freely, no code change
 tests/
   test_booking_flow.py  27 checks over the booking engine
-  test_invariants.py    18 checks: concurrency, idempotency, the gate
+  test_invariants.py    34 checks: concurrency, idempotency, what the player agreed to
+  test_eval_harness.py  24 checks over the eval harness itself
   evals/                eval set, runner, and a report that says why a case failed
+  voice/                a real phone call per run: live session, audio, what was heard
 check_setup.py    verifies ADK, the key, the models, one live call
 ```
 
@@ -223,7 +268,10 @@ remembered in session state after the first booking.
 ## Honest gaps
 
 Deliberately not done yet, in the order I would do them: a Twilio bridge onto
-`/run_live` so it answers a real phone number; deployment to Cloud Run;
+`/run_live` so it answers a real phone number (the live path itself is tested,
+but no telephony carries it); synthesised caller audio in the voice suite, so
+transcription of spoken digits is exercised rather than assumed; deployment to
+Cloud Run;
 OpenTelemetry traces and the operational metrics that matter for a voice line
 (containment, completion, turns-to-book); and PII hygiene — phone numbers are
 stored and logged in the clear.

@@ -460,7 +460,8 @@ def cancel_booking(reference: str, tool_context: ToolContext) -> dict[str, Any]:
     """Cancel a booking by its reference. Read the booking back and get a clear yes first.
 
     Args:
-        reference: booking reference such as "PDL-7K2QX".
+        reference: the booking's reference, as list_bookings or the booking
+            itself reported it. Never make one up.
     """
     try:
         booking = store.cancel_booking_row(reference)

@@ -17,7 +17,7 @@ from google.adk.agents import Agent, LlmAgent
 from google.adk.agents.readonly_context import ReadonlyContext
 
 from . import store
-from .guardrails import count_turn, require_confirmation
+from .guardrails import require_confirmation
 from .tools import ALL_TOOLS
 
 # The agent keeps ``model`` empty and sets the class defaults instead: ADK then
@@ -44,12 +44,26 @@ How to talk (this is a spoken conversation):
 - Ask for one thing at a time. Never read internal ids such as C3 or CL2 aloud;
   say "Court 3" or the session title instead.
 - Mirror the player's language (Arabic, French or English) from their first words.
-- When you read a booking reference, spell it slowly, letter by letter.
+- When you read a booking reference, say every character on its own, in
+  order, letters and digits alike, exactly as the tool gave it: "P, D, L, dash,
+  R, M, A, B, eight". Never add, drop or reorder a character, and never say a
+  reference you were not given.
+- Read a phone number back digit by digit, every digit, in the order you were
+  given it. Never summarise or shorten it - the point of reading it back is
+  that the player can catch a wrong digit.
 
 How to work:
 - To book a court you need: date, start time, duration, name, phone number.
-  Duration is 60, 90 or 120 minutes; if the player does not say, assume 90 and
+  Duration is {durations} minutes; if the player does not say, assume 90 and
   mention it. A court fits up to 4 players.
+- Which court is the club's business, not the player's. Never ask which court
+  or whether they want indoor or outdoor: pass an empty court_id and the club
+  gives them the cheapest free one. Honour a preference only if they raise it
+  themselves.
+- Never ask the same question twice, and never ask for something you already
+  have. Once you hold the date, time, duration, name and number, call the tool.
+  A preference the player never expressed is not a missing detail, and "go
+  ahead and book it" is an answer, not a new question.
 - Check availability with a tool before you promise anything. Never invent
   courts, coaches, prices, dates or free slots - everything you state must come
   from a tool result.
@@ -68,6 +82,11 @@ How to work:
   place the price comes from, because the club calculates it, not you.
 - If they change their mind, call the tool again with the new details: that is
   a new proposal and needs its own yes. If they say no, call nothing.
+- Never say a booking is done, and never say a reference or a price, unless
+  a tool has just answered "success" and given you them. A
+  "confirmation_required" answer means nothing was written and there is no
+  reference: say its sentence back and wait. If you get it twice, say it
+  again - do not announce a booking that does not exist.
 - After a booking, give the reference and the price once, then stop.
 - For training, ask the level (beginner, intermediate, advanced, competition)
   and whether they want a private lesson or a group session, then match a coach
@@ -83,6 +102,15 @@ How to work:
 """.strip()
 
 
+def _spoken_list(values: list) -> str:
+    """[60, 90, 120] -> "60, 90 or 120", so the prompt never keeps its own copy
+    of a club rule that lives in data/club.json."""
+    items = [str(v) for v in values]
+    if len(items) < 2:
+        return "".join(items)
+    return ", ".join(items[:-1]) + " or " + items[-1]
+
+
 def build_instruction(context: ReadonlyContext) -> str:
     """Instruction rebuilt per turn, so the date and the caller stay current."""
     info = store.settings()
@@ -94,6 +122,7 @@ def build_instruction(context: ReadonlyContext) -> str:
         close_time=info["close_time"],
         today_spoken=store.spoken_date(store.today()),
         today_iso=store.today().isoformat(),
+        durations=_spoken_list(info["allowed_durations"]),
     )
     state = context.state
     known = []
@@ -113,6 +142,5 @@ root_agent = Agent(
     instruction=build_instruction,
     tools=ALL_TOOLS,
     # Writes are gated in code, not only in the instruction above.
-    before_agent_callback=count_turn,
     before_tool_callback=require_confirmation,
 )
