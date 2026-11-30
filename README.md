@@ -20,7 +20,7 @@ conversation behaves.
 | Invariants (no key, no LLM) | **29 / 29** — concurrency, idempotency, and what the player agreed to |
 | Booking engine (no key, no LLM) | **27 / 27** — availability, pricing, policy, errors |
 | Eval harness (no key, no LLM) | **24 / 24** — chunking, quota classification, unscored vs failed |
-| Turn latency, text mode | **p50 2.2 s** per turn (model 1.8 s median) over 69 turns; 13 of them took over 10 s |
+| Turn latency, text mode | **p50 2.0 s** per turn (model 1.7 s median) over 69 turns; 16 of them took over 10 s |
 | Every push | the three offline suites run in [CI](.github/workflows/checks.yml) — the eval suite needs a key, see below |
 
 **No case-run has ever failed on behaviour** — and getting a number that
@@ -33,9 +33,9 @@ limits apart — it paces itself under the per-minute budget and re-runs what
 that limit starves, but stops outright on the daily cap, which no amount of
 retrying can fix. The 51 / 51 above is a batch that needed neither.
 
-The latency tail is the model, not the harness: 13 turns of 69 went over 10
-seconds with no rate-limiting in sight, which is the kind of thing a voice line
-would feel and a text transcript would hide.
+The latency tail is the model, not the harness: 16 turns of 69 went over 10
+seconds, which is the kind of thing a voice line would feel and a text
+transcript would hide. It is the loudest unfixed problem in the repo.
 
 That is also why CI runs only the offline suites: a job that calls Gemini on a
 free-tier key reports the quota, not the code. CI installs the pinned
