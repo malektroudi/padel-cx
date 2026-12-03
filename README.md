@@ -12,6 +12,38 @@ getting a booking wrong: a write gate that does not trust the prompt, a
 database that cannot double-book, and an eval suite that measures whether the
 conversation behaves.
 
+## Try it in two minutes, without an API key
+
+Most of this repo runs with no key, no account and no config. The database
+builds itself on first use, so a clone is all it takes.
+
+```bash
+git clone https://github.com/malektroudi/padel-cx.git
+cd padel-cx
+python -m venv .venv
+.venv/Scripts/pip install -r requirements.txt     # macOS/Linux: .venv/bin/pip
+.venv/Scripts/python tests/test_invariants.py     # macOS/Linux: .venv/bin/python
+```
+
+Needs Python 3.12. That last command is the one to run first if you only run
+one: 90 checks that try to break the booking guarantee, each printing what it
+attacked in a sentence.
+
+```
+PASS  calling twice with nobody saying anything in between books nothing
+PASS  a booking with no start time is refused, not proposed
+PASS  when that court is taken before the yes, the yes no longer applies
+PASS  a booking already cancelled: gate refuses (not_possible) and so does the
+      write (error), so no yes is ever spent on it
+PASS  the price in the read-back is the price that gets charged
+```
+
+Three more suites run the same way, all without a key: `test_booking_flow.py`
+(27 checks over the engine), `test_eval_harness.py` (26 over the eval runner's
+own logic), `test_spoken.py` (23 over whether the voice suite can actually
+hear). To talk to the agent, or to run the evals and the live call, you need a
+free Gemini key — see [Run it](#run-it) below, which takes about a minute more.
+
 ## Evidence
 
 | | |
@@ -103,15 +135,15 @@ free-tier key reports the quota, not the code. CI installs the pinned
 requirements, checks the agent still builds with its eleven tools, runs all
 three suites, and fails if an API key ever appears in a tracked file.
 
-```powershell
-.\.venv\Scripts\python.exe tests\test_booking_flow.py      # 27 checks, offline
-.\.venv\Scripts\python.exe tests\test_invariants.py        # 90 checks, offline
-.\.venv\Scripts\python.exe tests\test_eval_harness.py      # 26 checks, offline
-.\.venv\Scripts\python.exe tests\test_spoken.py            # 23 checks, offline
-.\.venv\Scripts\python.exe tests\voice\test_voice_gate.py  # a real call, needs a key
-.\.venv\Scripts\python.exe tests\evals\run_evals.py        # 17 eval cases, ~3 min
-.\.venv\Scripts\python.exe tests\evals\run_evals.py --runs 3 --judge
-.\.venv\Scripts\python.exe tests\evals\run_evals.py --only booking_needs_a_spoken_yes
+```bash
+.venv/Scripts/python tests/test_booking_flow.py      # 27 checks, no key
+.venv/Scripts/python tests/test_invariants.py        # 90 checks, no key
+.venv/Scripts/python tests/test_eval_harness.py      # 26 checks, no key
+.venv/Scripts/python tests/test_spoken.py            # 23 checks, no key
+.venv/Scripts/python tests/voice/test_voice_gate.py  # a real call, needs a key
+.venv/Scripts/python tests/evals/run_evals.py        # 17 eval cases, ~3 min
+.venv/Scripts/python tests/evals/run_evals.py --runs 3 --judge
+.venv/Scripts/python tests/evals/run_evals.py --only booking_needs_a_spoken_yes
 ```
 
 ## Five things worth reading the code for
@@ -345,8 +377,8 @@ writing it down gets a reference the club has never issued.
 
 It needs a key and a live socket, so it is not in CI:
 
-```powershell
-.\.venv\Scripts\python.exe tests\voice\test_voice_gate.py
+```bash
+.venv/Scripts/python tests/voice/test_voice_gate.py
 ```
 
 ### 5. The read-back had no price in it
@@ -389,11 +421,17 @@ cost a phone call to find.
 
 ## Run it
 
-```powershell
-cd "C:\Users\FK Info\OneDrive\Documents\Padel_CX"
-.\.venv\Scripts\python.exe check_setup.py     # key, models, one real API call
-.\.venv\Scripts\adk.exe web .                 # dev UI at http://127.0.0.1:8000
+Set up as in [Try it](#try-it-in-two-minutes-without-an-api-key) above, add a
+key as described below, then from the repo root:
+
+```bash
+.venv/Scripts/python check_setup.py     # key, models, one real API call
+.venv/Scripts/adk web .                 # dev UI at http://127.0.0.1:8000
 ```
+
+On macOS and Linux that is `.venv/bin/python` and `.venv/bin/adk`; every
+`.venv/Scripts/...` below works the same way. The commands assume you are in
+the repo root.
 
 Pick **padel_cx**, then type — or click the microphone and talk to it. Voice
 runs on `gemini-3.1-flash-live-preview`: you speak, it speaks back, and it can

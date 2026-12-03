@@ -1,3 +1,8 @@
 # Pinned: an agent's behaviour changes with its framework, so the eval numbers
 # in the README only mean something against a known version.
 google-adk[eval]==2.15.1
+
+# tests/voice/live_driver.py loads padel_cx/.env itself, the way `adk` does.
+# It arrives with google-adk today; pinned here so a visitor's install does
+# not depend on that staying true.
+python-dotenv==1.2.4
