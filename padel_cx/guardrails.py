@@ -12,13 +12,20 @@ The tool itself never runs. The same call is allowed through only when:
 
 * the fingerprint matches what was proposed - so the agent cannot quietly
   change the court, the time, the price, the name or the phone number between
-  asking and writing; and
+  asking and writing. It covers exactly what the player was told and nothing
+  else: a field they never heard must not be able to reject their yes, because
+  from their side that is the agent reading the same sentence back and never
+  booking anything; and
 * the player has spoken exactly once since the read-back - so the model can
   neither propose and confirm without the player saying anything, nor write
   something five turns later that the player already refused.
 
-A call that is missing a detail the booking cannot do without is refused before
-any of that, and leaves the state untouched. It is not a proposal: a read-back
+A call is refused outright, before any of that and without touching the state,
+when it is missing a detail the booking cannot do without, when the gate cannot
+describe it, or when it is already impossible - a court that is taken, an hour
+the club is shut, a reference that does not exist, a booking already cancelled.
+Those last ones are decided with the same ``store`` predicates the write tools
+use, so the two cannot disagree. It is not a proposal: a read-back
 with a hole where the start time should be is not something a player can agree
 to, and banking a fingerprint against one spends their "yes" on a booking that
 could never have been written - after which the corrected call is a new
@@ -54,17 +61,44 @@ WRITE_TOOLS = {
     "reschedule_booking",
 }
 
-#: The arguments that make two write calls "the same booking". Chosen so that
-#: harmless rewording ("tomorrow" -> "2026-11-28") does not force a second ask,
-#: while a changed court, time or price does.
+#: The arguments that make two write calls "the same booking" - exactly what
+#: the player was told, no more. Harmless rewording ("tomorrow" ->
+#: "2026-11-28") must not force a second ask, a changed court or time or price
+#: must, and a field the player never heard must never be able to reject their
+#: yes: that is invisible from their side, so the agent just reads the same
+#: sentence back again and nothing is ever booked. A real call died that way on
+#: ``players``, which a court read-back does not mention and a court price does
+#: not depend on. It stays for ``book_group_session``, where it is the seat
+#: count: there it is said out loud and it multiplies the price.
+#:
+#: ``court_id`` is deliberately absent: the read-back below names the court
+#: the club will actually hand over, which is a better key than the id the
+#: model happened to type. It covers an empty court_id and an explicit one
+#: alike, and it notices when that court is taken by somebody else.
+#:
+#: ``tests/test_invariants.py`` holds the rule to this from both sides - every
+#: argument in here has to change the read-back, and anything that changes the
+#: read-back has to change the key.
 IDENTITY_ARGS: dict[str, tuple[str, ...]] = {
-    "book_court": ("date_text", "time_text", "duration_minutes", "court_id",
-                   "player_name", "phone", "players"),
+    "book_court": ("date_text", "time_text", "duration_minutes",
+                   "player_name", "phone"),
     "book_private_training": ("date_text", "time_text", "duration_minutes", "coach_name",
-                              "player_name", "phone", "players"),
+                              "player_name", "phone"),
     "book_group_session": ("session_id", "date_text", "player_name", "phone", "players"),
     "cancel_booking": ("reference",),
     "reschedule_booking": ("reference", "date_text", "time_text"),
+}
+
+#: What each tool fills in when the model leaves a value out. The fingerprint
+#: applies them too, so a proposal of "0 minutes, you pick" and a confirmation
+#: of "90 minutes" are one booking rather than two. Without this the player
+#: gets asked twice because the model spelled the same thing differently.
+DEFAULTS: dict[tuple[str, str], int] = {
+    ("book_court", "duration_minutes"): 90,
+    ("book_court", "players"): 4,
+    ("book_private_training", "duration_minutes"): 60,
+    ("book_private_training", "players"): 1,
+    ("book_group_session", "players"): 1,
 }
 
 
@@ -102,10 +136,12 @@ def _spoken_and(items: list[str]) -> str:
     return ", ".join(items[:-1]) + " and " + items[-1]
 
 
-def _normalise(name: str, value: Any) -> str:
+def _normalise(name: str, value: Any, tool_name: str = "") -> str:
     """Resolve what the player said into what it means, so the key is semantic."""
     if value in (None, "", 0):
-        return ""
+        value = DEFAULTS.get((tool_name, name))
+        if value is None:
+            return ""
     text = str(value).strip().lower()
     try:
         if name == "date_text":
@@ -154,10 +190,29 @@ def _spoken_phone(phone: str) -> str:
     return " ".join(digits[i:i + 3] for i in range(0, len(digits), 3)) or str(phone)
 
 
-def fingerprint(tool_name: str, args: dict[str, Any]) -> str:
+def _spoken_key(sentence: str) -> str:
+    """A read-back as a key: case and spacing are not things a player hears."""
+    return " ".join(sentence.lower().split())
+
+
+def fingerprint(tool_name: str, args: dict[str, Any], read_back: str | None = None) -> str:
+    """A key for "the booking the player agreed to".
+
+    The arguments above are about the words the model used. The read-back is
+    about what the player actually heard, and it is part of the key because
+    some of it is not in the arguments at all: which court the club will hand
+    over, what that court costs, whether a cancellation falls inside the
+    charged window. All three can change between the read-back and the yes,
+    because somebody else books a court or because time passes - and when they
+    do, the player has to be asked again, since the thing they agreed to is
+    not the thing that would be written.
+    """
     parts = [tool_name] + [
-        f"{key}={_normalise(key, args.get(key))}" for key in IDENTITY_ARGS.get(tool_name, ())
+        f"{key}={_normalise(key, args.get(key), tool_name)}"
+        for key in IDENTITY_ARGS.get(tool_name, ())
     ]
+    said = read_back if read_back is not None else _read_back(tool_name, args)
+    parts.append("said=" + _spoken_key(said))
     return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
 
 
@@ -191,6 +246,81 @@ def _court_for(args: dict[str, Any], minutes: int) -> dict[str, Any]:
     return court or min(store.courts(), key=lambda c: c["price_per_hour"])
 
 
+def _why_not(tool_name: str, args: dict[str, Any]) -> str:
+    """Why this booking cannot be written, in words a player can hear, or "".
+
+    Answered with the same ``store`` predicates the write tools use, so the
+    gate and the write cannot end up disagreeing about the facts. A slot can
+    still be lost between this check and the write - that is what putting the
+    read-back in the key is for - but nothing that is already impossible
+    should ever be read out loud and agreed to.
+    """
+    try:
+        if tool_name in ("cancel_booking", "reschedule_booking"):
+            reference = str(args.get("reference", ""))
+            booking = store.get_booking(reference)
+            if booking is None:
+                return f"there is no booking with the reference {reference}"
+            if booking.get("status") != "confirmed":
+                return f"{booking['reference']} is already cancelled"
+            if tool_name == "cancel_booking":
+                return ""
+            day = store.parse_date(str(args.get("date_text") or booking["date"]))
+            start = store.parse_time(_normalise("time_text", args.get("time_text"))
+                                     or booking["start_time"])
+            minutes = int(booking["duration_minutes"])
+
+        elif tool_name == "book_group_session":
+            clinic = store.find_clinic(str(args.get("session_id", "")))
+            day = store.parse_date(str(args.get("date_text", "")))
+            if store.WEEKDAYS[day.weekday()] != clinic["weekday"]:
+                upcoming = ", ".join(store.spoken_date(d)
+                                     for d in store.clinic_dates(clinic)[:3])
+                return f"{clinic['title']} runs on {clinic['weekday']} - next: {upcoming}"
+            if store.is_past(day, store.parse_time(clinic["start_time"])):
+                return f"that {clinic['title']} session has already started"
+            seats = int(args.get("players") or 1)
+            left = store.clinic_seats_left(clinic["id"], day)
+            if left < seats:
+                return (f"{clinic['title']} has {left} seat(s) left on that date, "
+                        f"not {seats}")
+            return ""
+
+        else:
+            day = store.parse_date(str(args.get("date_text", "")))
+            start = store.parse_time(_normalise("time_text", args.get("time_text")))
+            minutes = int(args.get("duration_minutes")
+                          or DEFAULTS.get((tool_name, "duration_minutes"), 90))
+
+        if store.is_past(day, start):
+            return "that start time has already gone"
+        if start not in store.slot_range(day, minutes):
+            return (f"the club is not open for {minutes} minutes from "
+                    f"{store.hhmm(start)}")
+
+        if tool_name == "book_private_training":
+            coach = store.find_coach(str(args.get("coach_name", "")))
+            if not store.coach_works(coach, day, start, minutes):
+                return (f"{coach['name']} works {', '.join(coach['work_days'])} "
+                        f"{coach['work_hours'][0]} to {coach['work_hours'][1]}")
+            if not store.coach_is_free(coach["id"], day, start, minutes):
+                return f"{coach['name']} is already booked then"
+            if not store.free_courts(day, start, minutes, ""):
+                return "no court is free then, so the lesson cannot be held"
+            return ""
+
+        court_id = str(args.get("court_id") or "")
+        if court_id:
+            court = store.find_court(court_id)
+            if not store.court_is_free(court["id"], day, start, minutes):
+                return f"{court['name']} is already booked then"
+        elif not store.free_courts(day, start, minutes, ""):
+            return "no court is free then"
+        return ""
+    except Exception:  # noqa: BLE001 - an unreadable value is the read-back's problem
+        return ""
+
+
 def _read_back(tool_name: str, args: dict[str, Any]) -> str:
     """The sentence the agent must say before the write is allowed."""
     currency = store.settings()["currency"]
@@ -221,7 +351,8 @@ def _read_back(tool_name: str, args: dict[str, Any]) -> str:
             return (f"{seats} seat(s) in {clinic['title']} on {day} at {clinic['start_time']}, "
                     f"{total:g} {currency}{_who(args)}")
 
-        minutes = int(args.get("duration_minutes") or (90 if tool_name == "book_court" else 60))
+        minutes = int(args.get("duration_minutes")
+                      or DEFAULTS.get((tool_name, "duration_minutes"), 90))
         start = _normalise("time_text", args.get("time_text"))
         who = _who(args)
 
@@ -237,7 +368,10 @@ def _read_back(tool_name: str, args: dict[str, Any]) -> str:
         return (f"{court['name']} on {day} at {start} for {minutes} minutes, "
                 f"{price:g} {currency}{who}")
     except Exception:  # noqa: BLE001 - never let the read-back crash a call
-        return "this booking"
+        # Empty, not "this booking". The gate refuses to propose a booking it
+        # cannot describe: "shall I book this booking?" is not a question a
+        # player can answer, and a yes to it would authorise a write.
+        return ""
 
 
 def require_confirmation(tool: BaseTool, args: dict[str, Any], tool_context: ToolContext) -> dict[str, Any] | None:
@@ -262,8 +396,36 @@ def require_confirmation(tool: BaseTool, args: dict[str, Any], tool_context: Too
             "missing": missing,
         }
 
+    # Say it before keying it: if the booking cannot be described, it cannot be
+    # agreed to. Returning here leaves the state untouched, so this can neither
+    # bank consent nor spend any.
+    # Already impossible? Say so now. A player who agrees to a booking and is
+    # then told it could never have happened has been asked a pointless
+    # question, and on the phone it sounds like the agent was not listening.
+    why_not = _why_not(tool.name, args)
+    if why_not:
+        return {
+            "status": "not_possible",
+            "summary": (f"NOT BOOKED, and not proposed: {why_not}. Nothing was said to "
+                        f"the player and nothing is waiting on their answer. Tell them "
+                        f"that plainly and offer the next best thing - do not ask them "
+                        f"to confirm something that cannot happen."),
+            "reason": why_not,
+        }
+
+    read_back = _read_back(tool.name, args)
+    if not read_back:
+        return {
+            "status": "cannot_describe",
+            "summary": (f"NOT BOOKED. I could not work out what this booking even is, "
+                        f"so there is nothing to read back and nothing is waiting on the "
+                        f"player. Check the date, the time and the court against what "
+                        f"they told you, then call {tool.name} again. Do not ask them to "
+                        f"confirm a booking you cannot describe."),
+        }
+
     heard = heard_from_player(tool_context)
-    key = fingerprint(tool.name, args)
+    key = fingerprint(tool.name, args, read_back)
     pending = tool_context.state.get("pending_write") or {}
     same_request = pending.get("fingerprint") == key
     # The answer to a read-back is the next thing the player says. Nothing said
@@ -276,7 +438,6 @@ def require_confirmation(tool: BaseTool, args: dict[str, Any], tool_context: Too
         tool_context.state["confirmed_write_count"] = int(tool_context.state.get("confirmed_write_count", 0)) + 1
         return None
 
-    read_back = _read_back(tool.name, args)
     tool_context.state["pending_write"] = {
         "fingerprint": key,
         "invocation_id": tool_context.invocation_id,

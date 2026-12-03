@@ -208,8 +208,15 @@ def main() -> int:
           "a phone number that changed after the read-back needs a fresh yes")
     check(answered_next_turn("book_court", booking, dict(booking, player_name="Someone Else")) is not None,
           "a name that changed after the read-back needs a fresh yes")
-    check(answered_next_turn("book_court", booking, dict(booking, players=2)) is not None,
-          "a changed player count needs a fresh yes")
+    # A court booking's player count used to need a fresh yes, and that was
+    # wrong in a way that cost a whole phone call. It appears nowhere in the
+    # read-back and changes no price, so the player cannot have agreed to it -
+    # and the model invents it freely (0, 1, 2 and 4 all turned up for the same
+    # conversation), so gating consent on it meant a confirmed booking was
+    # refused over a number nobody had said. Reading it back instead would be
+    # worse: it would state an invented detail as though the player gave it.
+    check(answered_next_turn("book_court", booking, dict(booking, players=2)) is None,
+          "a court booking's player count does not cost the player their yes")
 
     clinic = store.clinics()[0]
     seats = dict(session_id=clinic["id"], date_text="next " + clinic["weekday"],
@@ -343,6 +350,266 @@ def main() -> int:
           and f"{paid:g} {currency}" in held["read_back"],
           f"the price in the read-back is the price that gets charged "
           f"({paid} vs {held['read_back']!r})")
+
+    # --- the fingerprint covers exactly what the player was told -----------
+
+    # A real phone call died on the other side of this rule. `players` was in
+    # the fingerprint; a court read-back never mentions it and a court price
+    # does not depend on it. So turn 2's players=0 and turn 3's players=1 were
+    # "different bookings", the player's "yes, that's right, please book it"
+    # was rejected over a difference they could not possibly have heard, and
+    # from their side the agent simply read the same sentence back again and
+    # never booked anything.
+    #
+    # The rule that follows: every argument able to reject a yes has to change
+    # what the player hears. Anything else does not belong in the fingerprint.
+    # This is checked by perturbing each one and watching the read-back.
+
+    slots = [s for s in store.slot_range(day, 90)
+             if not store.is_past(day, s) and store.free_courts(day, s, 90, "")]
+    first, second = store.hhmm(slots[0]), store.hhmm(slots[-1])
+    coaches = store.coaches()
+    clinics = store.clinics()
+    clinic_dates = store.clinic_dates(clinics[0])
+    clinic_day, next_clinic_day = (d.isoformat() for d in clinic_dates[:2])
+
+    court_baseline = dict(date_text="tomorrow", time_text=first, duration_minutes=90,
+                          court_id="", player_name="Nour", phone="98111222")
+    given = guardrails._court_for(court_baseline, 90)
+    other_court = next(c for c in store.courts() if c["name"] != given["name"])
+
+    lesson_baseline = dict(date_text="tomorrow", time_text=first, duration_minutes=60,
+                           coach_name=coaches[0]["name"], player_name="Nour",
+                           phone="98111222", level="beginner")
+    clinic_baseline = dict(session_id=clinics[0]["id"], date_text=clinic_day,
+                           player_name="Nour", phone="98111222", players=2)
+
+    #: for each write tool: a call the player could agree to, and a different
+    #: value for every argument that is allowed to reject their agreement
+    perturbations = {
+        # every argument the tool takes, not just the ones in the key: an
+        # argument that changes the read-back and is *not* in the key is how
+        # the agent reads back one booking and writes another
+        "book_court": (dict(court_baseline, players=2), {
+            "date_text": "saturday", "time_text": second, "duration_minutes": 120,
+            "court_id": other_court["id"], "player_name": "Rim", "phone": "97000111",
+            "players": 3,
+        }),
+        "book_private_training": (dict(lesson_baseline, players=1), {
+            "date_text": "saturday", "time_text": second, "duration_minutes": 120,
+            "coach_name": coaches[-1]["name"], "player_name": "Rim", "phone": "97000111",
+            "players": 2, "level": "competition",
+        }),
+        "book_group_session": (clinic_baseline, {
+            "session_id": clinics[-1]["id"], "date_text": next_clinic_day,
+            "player_name": "Rim", "phone": "97000111", "players": 3,
+        }),
+        "cancel_booking": ({"reference": late_booking["reference"]}, {"reference": "PDL-OTHER"}),
+        "reschedule_booking": (
+            {"reference": late_booking["reference"], "date_text": "tomorrow", "time_text": first},
+            {"date_text": "saturday", "time_text": second, "reference": "PDL-OTHER"},
+        ),
+    }
+
+    # The rule, both ways round, over every argument each tool takes:
+    #
+    #   the read-back changes  <->  the key changes
+    #
+    # Left to right is the dangerous direction - an argument that alters the
+    # sentence without altering the key lets the agent read back one booking
+    # and write another. Right to left is the one that cost a phone call: a
+    # key that moves while the sentence does not rejects a yes for a reason
+    # the player cannot hear, and from their side the agent just asks again.
+    for tool_name, identity in guardrails.IDENTITY_ARGS.items():
+        baseline, alternatives = perturbations[tool_name]
+        said = guardrails._read_back(tool_name, baseline)
+        key = guardrails.fingerprint(tool_name, baseline)
+        check(said != "",
+              f"the {tool_name} baseline read-back is sayable: {said!r}")
+        for arg in identity:
+            assert arg in alternatives, f"{tool_name}: no alternative for {arg}"
+        for arg, other in alternatives.items():
+            moved = dict(baseline, **{arg: other})
+            words_changed = guardrails._read_back(tool_name, moved) != said
+            key_changed = guardrails.fingerprint(tool_name, moved) != key
+            check(words_changed == key_changed,
+                  f"{tool_name}: changing {arg} moves the read-back and the key "
+                  f"together (read-back {'changed' if words_changed else 'same'}, "
+                  f"key {'changed' if key_changed else 'same'})")
+
+    # And the other direction, for the one that bit: a court booking's player
+    # count is not in the fingerprint, because it is not in the read-back.
+    pc = dict(court_baseline, players=0)
+    check(guardrails.fingerprint("book_court", pc)
+          == guardrails.fingerprint("book_court", dict(pc, players=1)),
+          "a court booking's player count cannot reject the player's yes")
+    check(guardrails.fingerprint("book_court", pc)
+          == guardrails.fingerprint("book_court", dict(pc, duration_minutes=90)),
+          "and neither can a duration the tool would have defaulted to anyway")
+    check(guardrails.fingerprint("book_group_session", clinic_baseline)
+          != guardrails.fingerprint("book_group_session", dict(clinic_baseline, players=4)),
+          "but a clinic's seat count still can - it is said aloud and it is the price")
+
+    # --- what the player agreed to cannot be overtaken by the world --------
+
+    # The read-back names a court and quotes a price, and both depend on who
+    # else has booked. Three probes got through the gate before the sentence
+    # became part of the key: the named court taken while the player was
+    # saying yes (told Court 4, would have written Court 5), the cheap court a
+    # lesson was priced on taken (quoted 100 TND, would have charged 110), and
+    # a booking that could not be described at all going out as "shall I book
+    # this booking?" with consent banked against it.
+
+    def blocker_at(court_id: str, start, minutes: int = 90) -> None:
+        """Somebody else takes this court, the way they would mid-conversation."""
+        row = court_fields(day.isoformat(), store.hhmm(start), f"9000{court_id}")
+        row["court_id"] = court_id
+        row["duration_minutes"] = minutes
+        try:
+            store.create_booking(row, [court_id])
+        except store.SlotTaken:
+            pass        # an earlier block already took it, which is the point
+
+    open_hour = next(s for s in store.slot_range(day, 90)
+                     if not store.is_past(day, s)
+                     and len(store.free_courts(day, s, 90, "")) == len(store.courts()))
+    wants = dict(date_text="tomorrow", time_text=store.hhmm(open_hour), duration_minutes=90,
+                 court_id="", player_name="Sonia", phone="96111000", players=2)
+    talking = FakeContext("race-1").says("a court tomorrow please")
+    offered = guardrails.require_confirmation(FakeTool("book_court"), wants, talking)
+    promised = guardrails._court_for(wants, 90)
+    check(promised["name"] in offered["read_back"],
+          "the read-back names a specific court, which is a promise about the world")
+
+    blocker_at(promised["id"], open_hour)          # somebody else takes it
+    talking.says("yes, book it")
+    check(guardrails.require_confirmation(FakeTool("book_court"), wants, talking) is not None,
+          "when that court is taken before the yes, the yes no longer applies")
+
+    # An hour the coach actually works and is free, with more than one court
+    # going: the gate refuses a lesson outside a coach's hours now, so a test
+    # that picks the first free slot of the day picks one it will not propose.
+    lesson_hour = next(s for s in store.slot_range(day, 60)
+                       if not store.is_past(day, s)
+                       and store.coach_works(coaches[0], day, s, 60)
+                       and store.coach_is_free(coaches[0]["id"], day, s, 60)
+                       and len(store.free_courts(day, s, 60, "")) > 1)
+    quoted_lesson = dict(date_text="tomorrow", time_text=store.hhmm(lesson_hour),
+                         duration_minutes=60, coach_name=coaches[0]["name"],
+                         player_name="Sonia", phone="96111000", level="beginner", players=1)
+    chatting = FakeContext("race-2").says("a lesson tomorrow please")
+    quote = guardrails.require_confirmation(FakeTool("book_private_training"),
+                                            quoted_lesson, chatting)
+    cheap = min(store.free_courts(day, lesson_hour, 60, ""), key=lambda c: c["price_per_hour"])
+    check(f"{coaches[0]['price_per_hour'] + store.price_for(cheap, 60):g}" in quote["read_back"],
+          "a lesson quote prices the court it would actually get")
+
+    # A lesson read-back names no court, only the total - so losing the cheap
+    # court matters only when the next one costs more. Several courts share the
+    # cheapest rate here, so take all of them: then the quote really moves, and
+    # a total the player never heard must not be writable on their old yes.
+    for court in store.free_courts(day, lesson_hour, 60, ""):
+        if court["price_per_hour"] == cheap["price_per_hour"]:
+            blocker_at(court["id"], lesson_hour, 60)
+    dearer = min(store.free_courts(day, lesson_hour, 60, ""),
+                 key=lambda c: c["price_per_hour"])
+    check(dearer["price_per_hour"] > cheap["price_per_hour"],
+          "the cheap courts are gone, so the lesson would now cost more")
+    chatting.says("yes please")
+    check(guardrails.require_confirmation(FakeTool("book_private_training"),
+                                          quoted_lesson, chatting) is not None,
+          "a lesson whose price moved before the yes has to be quoted again")
+
+    nonsense = dict(wants, date_text="whenever really")
+    puzzled = FakeContext("nope-1").says("book me something")
+    stuck = guardrails.require_confirmation(FakeTool("book_court"), nonsense, puzzled)
+    check(stuck["status"] == "cannot_describe",
+          "a booking the gate cannot describe is refused, not read back")
+    check(puzzled.state.get("pending_write") in (None, {}),
+          "and no consent is banked against a sentence nobody could answer")
+
+    # --- the gate refuses what the write would refuse ----------------------
+
+    # Five probes used to read cleanly out loud, collect a yes, and only then
+    # fail. The worst described an already-cancelled booking as though it were
+    # live and asked the player to agree to cancelling it again; another
+    # quoted Court 1 at 60 TND while Court 1 was taken.
+    #
+    # The gate answers "is this possible?" with the same store predicates the
+    # write tools use, so the two cannot disagree about the facts - and this
+    # is the check that keeps it that way. Each row is refused by the gate and
+    # refused by the tool; if either side ever changes its mind alone, a
+    # player goes back to agreeing to something impossible.
+
+    gone = datetime.now() - timedelta(hours=3)
+    # Earlier blocks have taken a lot of the day, so this needs an hour with
+    # two courts still going: one for somebody else to hold, one to book and
+    # then cancel.
+    held = next(s for s in store.slot_range(day, 90)
+                if not store.is_past(day, s) and len(store.free_courts(day, s, 90, "")) >= 2)
+    mine, spare = store.free_courts(day, held, 90, "")[:2]
+    blocker_at(mine["id"], held)
+
+    spent = court_fields(day.isoformat(), store.hhmm(held), "95555555")
+    spent["court_id"] = spare["id"]
+    _, doomed = store.create_booking(spent, [spare["id"]])
+    store.cancel_booking_row(doomed["reference"])
+
+    impossible = [
+        ("a start time that has gone", "book_court",
+         dict(date_text=gone.date().isoformat(), time_text=gone.strftime("%H:00"),
+              duration_minutes=90, court_id="", player_name="Ali", phone="95000111", players=2),
+         lambda a: tools.book_court(a["date_text"], a["time_text"], 90, "", "Ali",
+                                    "95000111", 2, FakeContext("x"))),
+        ("an hour the club is shut", "book_court",
+         dict(date_text="tomorrow", time_text="04:00", duration_minutes=90, court_id="",
+              player_name="Ali", phone="95000111", players=2),
+         lambda a: tools.book_court("tomorrow", "04:00", 90, "", "Ali",
+                                    "95000111", 2, FakeContext("x"))),
+        ("a named court somebody else has", "book_court",
+         dict(date_text="tomorrow", time_text=store.hhmm(held), duration_minutes=90,
+              court_id=mine["id"], player_name="Ali", phone="95000111", players=2),
+         lambda a: tools.book_court("tomorrow", store.hhmm(held), 90, a["court_id"],
+                                    "Ali", "95000111", 2, FakeContext("x"))),
+        ("a reference that does not exist", "cancel_booking",
+         {"reference": "PDL-NOPE1"},
+         lambda a: tools.cancel_booking("PDL-NOPE1", FakeContext("x"))),
+        ("a booking already cancelled", "cancel_booking",
+         {"reference": doomed["reference"]},
+         lambda a: tools.cancel_booking(a["reference"], FakeContext("x"))),
+        ("a lesson outside the coach's hours", "book_private_training",
+         dict(date_text="tomorrow", time_text="07:00", duration_minutes=60,
+              coach_name=coaches[0]["name"], player_name="Ali", phone="95000111",
+              level="beginner", players=1),
+         lambda a: tools.book_private_training("tomorrow", "07:00", 60, a["coach_name"],
+                                               "Ali", "95000111", "beginner", 1,
+                                               FakeContext("x"))),
+    ]
+
+    for label, tool_name, call_args, write in impossible:
+        asked = guardrails.require_confirmation(FakeTool(tool_name), call_args,
+                                                FakeContext(f"imp-{label}").says("go on"))
+        gate_says_no = asked is not None and asked.get("status") == "not_possible"
+        wrote = write(call_args)
+        write_says_no = wrote.get("status") != "success"
+        check(gate_says_no and write_says_no,
+              f"{label}: gate refuses ({asked.get('status')}) and so does the write "
+              f"({wrote.get('status')}), so no yes is ever spent on it")
+
+    # And the other way: something genuinely bookable is still proposed, and
+    # still written once they agree. A gate that refuses everything is safe
+    # and useless.
+    ok_hour = next(s for s in store.slot_range(day, 90)
+                   if not store.is_past(day, s) and store.free_courts(day, s, 90, ""))
+    doable = dict(date_text="tomorrow", time_text=store.hhmm(ok_hour), duration_minutes=90,
+                  court_id="", player_name="Yosr", phone="95777888", players=2)
+    saying = FakeContext("yes-1").says("a court tomorrow")
+    asked = guardrails.require_confirmation(FakeTool("book_court"), doable, saying)
+    check(asked["status"] == "confirmation_required",
+          "a bookable court is still proposed, so the gate has not just gone quiet")
+    saying.says("yes please")
+    check(guardrails.require_confirmation(FakeTool("book_court"), doable, saying) is None,
+          "and their yes still writes it")
 
     # --- club policy lives in one place -----------------------------------
 

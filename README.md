@@ -17,13 +17,13 @@ conversation behaves.
 | | |
 | --- | --- |
 | Eval suite (needs a key) | **17 / 17 case-runs** — every case scored 1.00 by the LLM judge on `gemini-3.5-flash-lite`, none unscored |
-| Invariants (no key, no LLM) | **43 / 43** — concurrency, idempotency, and what the player agreed to |
+| Invariants (no key, no LLM) | **90 / 90** — concurrency, idempotency, and what the player agreed to |
 | Voice path (needs a key) | **16 / 16** — a court booked by phone: the gate, the read-back, the digits, the reference, the silence |
 | What the caller heard (no key, no LLM) | **23 / 23** — the voice suite's own ears: spoken digits, spoken prices, spelled references |
 | Booking engine (no key, no LLM) | **27 / 27** — availability, pricing, policy, errors |
 | Eval harness (no key, no LLM) | **26 / 26** — chunking, quota classification, unscored vs failed, no rotted case |
-| What a caller waits | **1.1 – 1.8 s** of silence per turn, **4.2 – 5.3 s** on a call's first turn |
-| Turn latency, text mode | **p50 2.7 s, p95 4.7 s** over 23 turns; none over 10 s |
+| What a caller waits | **1.3 – 2.1 s** of silence per turn, **4.2 – 6.1 s** on a call's first turn |
+| Turn latency, text mode | **p50 2.7 – 8.5 s** across six runs; the p95 swings 4.7 – 50 s, so it is not a benchmark |
 | Every push | the four offline suites run in [CI](.github/workflows/checks.yml) — the eval and voice suites need a key, see below |
 
 **No case-run has ever failed because the agent booked something wrong.** Cases
@@ -60,9 +60,9 @@ in two:
 
 | | |
 | --- | --- |
-| silence before the first audio, first turn of a call | 4.2 – 5.3 s |
-| silence before the first audio, every turn after that | 1.1 – 1.8 s |
-| the agent then talking | 6.8 – 12.0 s |
+| silence before the first audio, first turn of a call | 4.2 – 6.1 s |
+| silence before the first audio, every turn after that | 1.3 – 2.1 s |
+| the agent then talking | 5.6 – 12.7 s |
 
 A "fourteen-second turn" is one second of waiting and thirteen of talking. The
 caller is not kept waiting at all; they are talked at. That is worth fixing on
@@ -87,7 +87,13 @@ me check" before looking anything up, measured no difference, and took the rule
 back out. It belongs with the Twilio bridge, where the live session can be
 opened while the phone is still ringing.
 
-So the suite now holds a budget instead of a number. No turn may leave the
+One number worth not dressing up: the text-mode p95 ranges from 4.7 s to 50 s
+across six runs of the same 23 turns. One slow response out of 23 moves it that
+far, and the free tier serves whatever it serves. Quoting the 4.7 s run on its
+own would be picking the nice one, so both ends are in the table. The median is
+the honest summary, and even that moves between 2.7 s and 8.5 s.
+
+So the suite holds a budget instead of a number. No turn may leave the
 caller in silence for more than 8 seconds, or talk for more than 25 without
 stopping — loose on purpose, to catch a turn that sounds like a dropped call or
 a monologue rather than to police a second.
@@ -99,7 +105,7 @@ three suites, and fails if an API key ever appears in a tracked file.
 
 ```powershell
 .\.venv\Scripts\python.exe tests\test_booking_flow.py      # 27 checks, offline
-.\.venv\Scripts\python.exe tests\test_invariants.py        # 43 checks, offline
+.\.venv\Scripts\python.exe tests\test_invariants.py        # 90 checks, offline
 .\.venv\Scripts\python.exe tests\test_eval_harness.py      # 26 checks, offline
 .\.venv\Scripts\python.exe tests\test_spoken.py            # 23 checks, offline
 .\.venv\Scripts\python.exe tests\voice\test_voice_gate.py  # a real call, needs a key
@@ -184,6 +190,74 @@ all, with the missing detail named in words the agent can ask with — and
 checked from both sides: an incomplete call leaves nothing waiting for a yes,
 and a malformed call arriving between a good read-back and the player's yes
 does not cost them that yes.
+
+#### Attacking that fix found three more
+
+Closing a hole is a change, and a change deserves the same treatment. Three
+probes against the repaired gate got through:
+
+| probe | the player was told | what would have been written |
+| --- | --- | --- |
+| the named court is taken while they say yes | Court 4 - Garden | **Court 5 - Garden** |
+| the cheap court a lesson was priced on is taken | **100 TND** | **110 TND** |
+| the booking cannot be described at all | *"shall I book this booking?"* | consent banked against it |
+
+The first two have the same cause, and it was mine. Making the read-back name
+and price the court the club would actually hand over turned the sentence into
+a claim about the world — which court is free, what it costs — while the key
+stayed a claim about the model's arguments. Two answers to "what did the player
+agree to", and only one of them was being checked. The second row is the
+original *quoted 100, charged 115* hole, reopened from the other side.
+
+So the key stopped being a summary of the sentence and became the sentence:
+`fingerprint` hashes the read-back itself, case-folded. Anything that changes
+what the player heard changes the key by construction, including the things
+that change because somebody else booked a court or because time passed over
+the cancellation window. `court_id` came *out* of the argument list, because
+the court named in the sentence is a better key than the id the model typed —
+it covers an empty `court_id` and an explicit one alike, and it notices when
+that court is gone.
+
+That also makes the rule checkable as a biconditional, which is how
+[`tests/test_invariants.py`](tests/test_invariants.py) now states it — over
+every argument of every write tool:
+
+> the read-back changes **if and only if** the key changes
+
+Left to right is the dangerous direction: a field that moves the sentence
+without moving the key lets the agent read back one booking and write another.
+Right to left is the one that cost a phone call.
+
+#### And then a whole class of them
+
+A booking can be complete, describable, and still impossible. Five of those
+read cleanly out loud, collected a yes, and only then failed:
+
+```
+read back : Court 1 - Panoramic on Friday 04 December at 08:00, 60 TND
+after yes : unavailable - Court 1 - Panoramic was just taken for that slot.
+
+read back : cancel PDL-WJ265, court on Friday 04 December at 08:00, at no charge
+after yes : error - PDL-WJ265 is already cancelled.
+```
+
+The second one describes an **already-cancelled booking as though it were
+live** and asks the player to agree to cancelling it again. The others: a start
+time that had gone, an hour the club is shut, a reference that does not exist.
+
+The gate now asks "is this possible?" before it asks the player anything, and
+answers with the same `store` predicates the write tools use — `is_past`,
+`slot_range`, `court_is_free`, `coach_works`, `coach_is_free`,
+`clinic_seats_left`, `get_booking`. Not a second copy of the rules: the same
+functions, so the two cannot come to different conclusions about the facts. A
+slot can still be lost in the moment between that check and the write, which is
+exactly what putting the read-back in the key is for.
+
+The check that keeps them honest runs both sides of each case: the gate refuses
+it **and** the tool refuses it. If either ever changes its mind alone, a player
+goes back to agreeing to something that cannot happen. And one case runs the
+other way — a bookable court is still proposed and a yes still writes it,
+because a gate that refuses everything is safe and useless.
 
 ### 2. The database refuses to double-book
 
@@ -357,7 +431,7 @@ padel_cx/
 data/club.json    courts, coaches, clinics, prices, FAQ - edit freely, no code change
 tests/
   test_booking_flow.py  27 checks over the booking engine
-  test_invariants.py    43 checks: concurrency, idempotency, what the player agreed to
+  test_invariants.py    90 checks: concurrency, idempotency, what the player agreed to
   test_eval_harness.py  26 checks over the eval harness itself
   test_spoken.py        23 checks over the voice suite's ears, offline
   evals/                eval set, runner, and a report that says why a case failed
