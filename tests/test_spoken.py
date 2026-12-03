@@ -28,7 +28,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from tests.voice.spoken import (  # noqa: E402
-    as_digits, digits_said, numbers_said, spelled_out, spelled_runs, words_of)
+    as_digits, digits_said, numbers_said, sounds_french, spelled_out, spelled_runs,
+    words_of)
 
 CHECKS: list[tuple[bool, str]] = []
 
@@ -112,6 +113,24 @@ def main() -> int:
           "and no run in an ordinary sentence is long enough to be a reference")
     check(not spelled_out("ACE", "a court, exactly"),
           "the first letters of three words are not a spelled reference")
+
+    # --- and which language the agent answered in -------------------------
+
+    # The club mirrors the player's language. Over audio that means hearing
+    # which language it is before answering, so the voice suite checks the
+    # reply a French caller gets - and this is the word count it checks with,
+    # pinned here to real replies of both kinds so it cannot quietly start
+    # saying yes to everything.
+    french = ("Bonjour, nous avons cinq terrains libres demain a huit heures du "
+              "matin, a partir de 45 dinars pour 90 minutes. Quel est votre nom?")
+    english = ("Good morning. We have 5 courts free tomorrow at 8 in the morning, "
+               "starting from 45 dinars for 90 minutes. What name should I put on "
+               "the booking?")
+    check(sounds_french(french), "a real French reply is recognised as French")
+    check(not sounds_french(english), "and a real English one is not")
+    check(not sounds_french("Oui."),
+          "one French word is not a French reply, so a stray oui cannot pass it")
+    check(not sounds_french(""), "and neither is silence")
 
     failures = [label for ok, label in CHECKS if not ok]
     print(f"\n{len(CHECKS) - len(failures)}/{len(CHECKS)} checks passed")

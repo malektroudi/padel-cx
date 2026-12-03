@@ -27,6 +27,7 @@ import asyncio
 import os
 import sys
 import time
+import wave
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -46,10 +47,31 @@ from google.genai import types  # noqa: E402
 #: A live turn can stall on a slow model; fail the turn rather than hang a suite.
 TURN_TIMEOUT_SECONDS = 90
 
+#: What the live API wants coming *in*: 16 kHz 16-bit mono PCM.
+INPUT_SAMPLE_RATE = 16_000
+#: ~100 ms of it per message, which is what a phone bridge would send.
+AUDIO_CHUNK_BYTES = INPUT_SAMPLE_RATE * 2 // 10
+
 #: The live API answers in 24 kHz 16-bit mono PCM, so a byte count is a clock.
 #: It is the only way to tell "the model was slow" from "the answer was long":
 #: both show up as one slow turn, and only the first is a latency problem.
 SPEECH_BYTES_PER_SECOND = 24_000 * 2
+
+
+def pcm_of(fixture: Path) -> bytes:
+    """The raw samples inside a caller fixture, checked for format first.
+
+    A wrong sample rate does not fail loudly at the API - it is heard as a
+    chipmunk or a drawl and comes back as nonsense transcription, which looks
+    like the agent misunderstanding rather than the test misconfiguring.
+    """
+    with wave.open(str(fixture)) as w:
+        shape = (w.getnchannels(), w.getframerate(), w.getsampwidth())
+        if shape != (1, INPUT_SAMPLE_RATE, 2):
+            raise ValueError(
+                f"{fixture.name}: need mono {INPUT_SAMPLE_RATE} Hz 16-bit, got "
+                f"{shape[0]} channel(s) at {shape[1]} Hz, {shape[2] * 8}-bit")
+        return w.readframes(w.getnframes())
 
 
 def _said_once(text: str) -> str:
@@ -77,6 +99,11 @@ class Turn:
     #: what each tool answered - "confirmation_required" or "success" decides
     #: whether a booking exists, and the agent must not claim otherwise
     tool_results: list[dict] = field(default_factory=list)
+    #: True when this turn went down the line as audio rather than as text
+    as_audio: bool = False
+    #: what the model transcribed from the caller's audio - the ears, not the
+    #: mouth. The whole booking rests on this being right.
+    heard: str = ""
     #: what the model's own transcription says it spoke
     transcribed: str = ""
     #: every transcription piece as it arrived, for debugging the stream
@@ -126,14 +153,25 @@ class Turn:
         """What the caller heard. The transcription is the record; text is a fallback."""
         return _said_once(self.transcribed or self.written).strip()
 
+    @property
+    def heard_clean(self) -> str:
+        """What the caller's turn was understood as, de-duplicated."""
+        return _said_once(self.heard)
+
     def spoke_about(self, *words: str) -> bool:
         """True when every word appears in what the agent said aloud."""
         heard = self.spoken.lower()
         return all(word.lower() in heard for word in words)
 
 
-async def speak(turns: list[str], model: str = "") -> list[Turn]:
-    """Say each line into one live session, in order, and report what came back."""
+async def speak(turns: list[str | Path], model: str = "") -> list[Turn]:
+    """Say each turn into one live session, in order, and report what came back.
+
+    A turn is either a string, sent as text, or a path to a WAV fixture, sent
+    as audio the way a phone bridge would send it. Audio turns are what prove
+    the ears work: a phone number has to survive speech recognition before the
+    booking can possibly be right.
+    """
     if model:
         os.environ["PADEL_LIVE_MODEL"] = model
     from padel_cx.agent import root_agent  # imported after the env is set
@@ -142,10 +180,18 @@ async def speak(turns: list[str], model: str = "") -> list[Turn]:
     session = await runner.session_service.create_session(
         app_name="padel_cx_voice", user_id="caller")
     queue = LiveRequestQueue()
+    aloud = any(isinstance(turn, Path) for turn in turns)
     config = RunConfig(
         response_modalities=["AUDIO"],
         output_audio_transcription=types.AudioTranscriptionConfig(),
         input_audio_transcription=types.AudioTranscriptionConfig(),
+        # With real audio the turn boundaries are marked explicitly rather than
+        # left to voice activity detection. A fixture has no trailing silence
+        # for a detector to find, and a test wants the same boundaries every
+        # run rather than whatever the detector decides this time.
+        realtime_input_config=types.RealtimeInputConfig(
+            automatic_activity_detection=types.AutomaticActivityDetection(disabled=True),
+        ) if aloud else None,
     )
 
     transcript: list[Turn] = []
@@ -154,10 +200,20 @@ async def speak(turns: list[str], model: str = "") -> list[Turn]:
 
     try:
         for line in turns:
-            turn = Turn(said=line)
+            as_audio = isinstance(line, Path)
+            turn = Turn(said=line.stem if as_audio else line, as_audio=as_audio)
             transcript.append(turn)
             turn.asked_at = time.perf_counter()
-            queue.send_content(types.Content(role="user", parts=[types.Part(text=line)]))
+            if as_audio:
+                queue.send_activity_start()
+                pcm = pcm_of(line)
+                for at in range(0, len(pcm), AUDIO_CHUNK_BYTES):
+                    queue.send_realtime(types.Blob(
+                        data=pcm[at:at + AUDIO_CHUNK_BYTES],
+                        mime_type=f"audio/pcm;rate={INPUT_SAMPLE_RATE}"))
+                queue.send_activity_end()
+            else:
+                queue.send_content(types.Content(role="user", parts=[types.Part(text=line)]))
             try:
                 await asyncio.wait_for(_collect(stream, turn), timeout=TURN_TIMEOUT_SECONDS)
             except asyncio.TimeoutError:
@@ -182,6 +238,11 @@ async def _collect(stream, turn: Turn) -> None:
             turn.tool_results.append({"tool": answer.name,
                                       "status": body.get("status", "?"),
                                       "summary": str(body.get("summary", ""))[:200]})
+
+        # Note the asymmetry: the RunConfig field is input_audio_transcription,
+        # the event field is input_transcription.
+        if event.input_transcription and event.input_transcription.text:
+            turn.heard += event.input_transcription.text
 
         if event.output_transcription and event.output_transcription.text:
             # The live API sends transcription in chunks and may repeat a
@@ -209,7 +270,10 @@ async def _collect(stream, turn: Turn) -> None:
 
 def print_transcript(transcript: list[Turn]) -> None:
     for i, turn in enumerate(transcript, 1):
-        print(f"\n[{i}] caller: {turn.said}")
+        how = "says aloud" if turn.as_audio else "types"
+        print(f"\n[{i}] caller {how}: {turn.said}")
+        if turn.as_audio:
+            print(f"    heard : {turn.heard_clean or '(nothing transcribed)'}")
         print(f"    tools : {turn.tools or '(none)'}")
         for call, args in zip(turn.tools, turn.tool_args):
             if call.startswith(("book_", "cancel_", "reschedule_")):

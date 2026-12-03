@@ -50,8 +50,9 @@ free Gemini key — see [Run it](#run-it) below, which takes about a minute more
 | --- | --- |
 | Eval suite (needs a key) | **17 / 17 case-runs** — every case scored 1.00 by the LLM judge on `gemini-3.5-flash-lite`, none unscored |
 | Invariants (no key, no LLM) | **90 / 90** — concurrency, idempotency, and what the player agreed to |
-| Voice path (needs a key) | **16 / 16** — a court booked by phone: the gate, the read-back, the digits, the reference, the silence |
-| What the caller heard (no key, no LLM) | **23 / 23** — the voice suite's own ears: spoken digits, spoken prices, spelled references |
+| Voice path, typed in (needs a key) | **16 / 16** — a court booked by phone: the gate, the read-back, the digits, the reference, the silence |
+| Voice path, spoken aloud (needs a key) | **18 / 18** — the same booking from synthesised caller audio: what the ears heard, in French too |
+| What the caller heard (no key, no LLM) | **27 / 27** — the voice suites' own ears: spoken digits, spoken prices, spelled references, which language |
 | Booking engine (no key, no LLM) | **27 / 27** — availability, pricing, policy, errors |
 | Eval harness (no key, no LLM) | **26 / 26** — chunking, quota classification, unscored vs failed, no rotted case |
 | What a caller waits | **1.3 – 2.1 s** of silence per turn, **4.2 – 6.1 s** on a call's first turn |
@@ -139,14 +140,16 @@ three suites, and fails if an API key ever appears in a tracked file.
 .venv/Scripts/python tests/test_booking_flow.py      # 27 checks, no key
 .venv/Scripts/python tests/test_invariants.py        # 90 checks, no key
 .venv/Scripts/python tests/test_eval_harness.py      # 26 checks, no key
-.venv/Scripts/python tests/test_spoken.py            # 23 checks, no key
+.venv/Scripts/python tests/test_spoken.py            # 27 checks, no key
 .venv/Scripts/python tests/voice/test_voice_gate.py  # a real call, needs a key
+.venv/Scripts/python tests/voice/test_voice_audio.py # the same call, spoken aloud
+.venv/Scripts/python tests/voice/make_fixtures.py    # re-synthesise the caller (Windows)
 .venv/Scripts/python tests/evals/run_evals.py        # 17 eval cases, ~3 min
 .venv/Scripts/python tests/evals/run_evals.py --runs 3 --judge
 .venv/Scripts/python tests/evals/run_evals.py --only booking_needs_a_spoken_yes
 ```
 
-## Five things worth reading the code for
+## Six things worth reading the code for
 
 ### 1. The write gate does not trust the prompt
 
@@ -416,8 +419,75 @@ number. The other looked for `45` in a sentence where the agent says "forty
 five dinars". Both had passed on earlier runs by luck, which is the worst way
 for a check to pass. They are pure functions over strings, so they now live in
 [`tests/voice/spoken.py`](tests/voice/spoken.py) with
-[23 checks that run in CI](tests/test_spoken.py): a parsing mistake should not
+[27 checks that run in CI](tests/test_spoken.py): a parsing mistake should not
 cost a phone call to find.
+
+### 6. The caller has a voice, and it mishears things
+
+Everything above still typed the caller's turns onto the live queue. That
+exercises the live model, the invocation lifecycle, the callbacks and the gate
+— everything except the ears. And the ears are where a booking goes wrong in a
+way nothing else can catch: `"nine eight, one one one, two two two"` has to come
+back as `98111222` before the booking can possibly be right, and a digit lost in
+transcription is written to the database as fact.
+
+So the caller got a voice. [`make_fixtures.py`](tests/voice/make_fixtures.py)
+synthesises their turns with Windows' own speech engine — no account, no key, no
+card — straight out at 16 kHz 16-bit mono, which is what the live API wants
+coming in. The WAVs are **committed**, which matters three times over: the same
+audio every run, so a failure is the agent changing rather than a synthesiser
+changing; it runs on machines that have no `System.Speech`; and anyone can play
+`fixtures/phone_number.wav` and hear exactly what the agent was asked. The
+default voice is flat and synthetic, which makes it a harder thing to transcribe
+than a person, not an easier one.
+
+Then [`test_voice_audio.py`](tests/voice/test_voice_audio.py) places the call
+for real: audio down the wire in ~100 ms blobs, turn boundaries marked
+explicitly rather than left to voice activity detection, and
+`input_transcription` read back to see what the model actually heard.
+
+**The number survived. The name did not.**
+
+```
+spoken : My name is Malek and my number is nine eight, one one one, two two two.
+heard  : My name is Malak and my number is nine eight one one one two two two.
+```
+
+Every digit, in order, and `98111222` reached the database intact — including
+from a second fixture that gives the number as one unbroken run, the way people
+actually say one. But `Malek` came back as `Malak`, reproducibly, and `Malak` is
+what got written.
+
+No prompt and no gate fixes a US English voice hearing a Tunisian name. What
+the agent is responsible for is narrower and checkable, so that is what is
+asserted: **it writes the name it heard, and it says that name out loud before
+writing it.** The read-back did its job —
+
+> Court 5 Jardin pour demain à 8h pendant 90 minutes, au prix de 45 dinars,
+> pour vous Malak, on 98 111 222. Est-ce que ça vous va ?
+
+— so a mis-heard name is a conversation the player can correct, rather than a
+booking in somebody else's name. That is the whole argument for reading a
+booking back, and it took real audio to demonstrate it on something other than
+a hypothetical.
+
+Two more things fell out. The French fixture is answered **in French, decided
+from audio alone** — which the text evals cannot show, because there the
+language is sitting in the prompt as characters. And speaking costs far more
+than typing, almost all of it on the first turn:
+
+| | typed in | spoken aloud |
+| --- | --- | --- |
+| silence before the first audio, first turn | 4.2 – 6.1 s | **13.2 – 29.2 s** |
+| every turn after that | 1.3 – 2.1 s | 2.8 – 3.8 s |
+
+So the two budgets are separate, and neither is a performance target: the first
+turn gets a dropped-call ceiling, and the turns after it get a tighter one,
+because a conversation survives one slow opening but not slow replies
+throughout. The 13–29 s is session setup meeting a model that now has audio to
+take in, and it is the loudest unfixed number in the repo — the Twilio bridge is
+where it gets fixed, by opening the live session while the phone is still
+ringing.
 
 ## Run it
 
@@ -471,12 +541,15 @@ tests/
   test_booking_flow.py  27 checks over the booking engine
   test_invariants.py    90 checks: concurrency, idempotency, what the player agreed to
   test_eval_harness.py  26 checks over the eval harness itself
-  test_spoken.py        23 checks over the voice suite's ears, offline
+  test_spoken.py        27 checks over the voice suites' ears, offline
   evals/                eval set, runner, and a report that says why a case failed
   voice/                a real phone call per run: live session, audio, timings
     live_driver.py      speaks turns into one live session; times silence and speech
     spoken.py           reads a transcript the way the caller would
     test_voice_gate.py  the gate, the read-back, the digits, the reference, the budget
+    test_voice_audio.py the same booking, spoken aloud: what the ears actually heard
+    make_fixtures.py    synthesises the caller's turns (Windows speech, no account)
+    fixtures/           those turns as committed 16 kHz WAVs, so runs are identical
 check_setup.py    verifies ADK, the key, the models, one live call
 ```
 
@@ -509,8 +582,9 @@ Deliberately not done yet, in the order I would do them: a Twilio bridge onto
 `/run_live` so it answers a real phone number (the live path itself is tested,
 but no telephony carries it) — and with it the only latency worth chasing, the
 4.2 s of session setup on a call's first turn, which can happen while the phone
-rings; synthesised caller audio in the voice suite, so transcription of spoken
-digits is exercised rather than assumed; deployment to Cloud Run;
+rings; deployment to Cloud Run (where the request timeout would cut a call at
+five minutes unless raised, and a dropped connection would lose the pending
+read-back, since session state is still in memory);
 OpenTelemetry traces and the operational metrics that matter for a voice line
 (containment, completion, turns-to-book); and PII hygiene — phone numbers are
 stored and logged in the clear.

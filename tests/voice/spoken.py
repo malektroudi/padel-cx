@@ -136,3 +136,33 @@ def digits_said(number: str, spoken: str) -> bool:
     wanted = "".join(c for c in number if c.isdigit())
     heard = "".join(c for c in as_digits(spoken) if c.isdigit())
     return wanted in heard
+
+
+#: Words common in the club's French replies and rare in its English ones.
+#: The agent mirrors the player's language, and from audio that means it has to
+#: hear *which* language before it can answer in it.
+#: Unaccented and unhyphenated, on purpose: words_of() splits on anything that
+#: is not a letter or a digit, so an accent is a word boundary and "reserver"
+#: is what survives of "réserver", "ce" of "est-ce". Listing the accented or
+#: hyphenated spellings too would look thorough and match nothing.
+FRENCH_MARKERS = (
+    "bonjour", "bonsoir", "merci", "terrain", "terrains", "reserver",
+    "reservation", "heures", "demain", "votre", "vous", "nous", "avons",
+    "dinars", "minutes", "voulez", "souhaitez", "disponibles", "prix",
+    "je", "oui", "pour", "avec", "une", "des", "du", "est", "ce",
+)
+ENGLISH_GIVEAWAYS = ("the ", "your ", "would you", "shall i", "we have", "booking")
+
+
+def sounds_french(spoken: str) -> bool:
+    """Was this answered in French rather than English?
+
+    A word count, not a language model: at least three French markers and no
+    English giveaway. It only has to separate this agent's French replies from
+    its English ones, and `tests/test_spoken.py` pins it to real examples of
+    both so it cannot quietly start answering yes to everything.
+    """
+    text = " " + " ".join(words_of(spoken)) + " "
+    hits = sum(1 for word in FRENCH_MARKERS if f" {word} " in text)
+    english = any(giveaway in spoken.lower() for giveaway in ENGLISH_GIVEAWAYS)
+    return hits >= 3 and not english
