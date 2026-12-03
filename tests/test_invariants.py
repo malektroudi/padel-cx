@@ -273,6 +273,53 @@ def main() -> int:
     check(f"{expected:g}" in quoted["read_back"],
           "the lesson quote prices the only free court, not the cheapest on the list")
 
+    # --- a booking missing its details is not a proposal -------------------
+
+    # A real run called book_court with no time_text. The gate took it as a
+    # proposal, built the sentence "Court 2 - Panoramic on Friday 04 December
+    # at  for 90 minutes, 60 TND" - a hole where the start time belongs - and
+    # banked a fingerprint against it. The player said "Yes please." to a
+    # booking that could never be written, so the corrected call counted as a
+    # new proposal and they were asked to confirm a second time.
+    timeless = dict(date_text="tomorrow", duration_minutes=90, court_id="C2",
+                    player_name="Malek", phone="98 111 222", players=2)
+    fresh = FakeContext("hole-1").says("book it for me")
+    refused = guardrails.require_confirmation(FakeTool("book_court"), timeless, fresh)
+    check(refused["status"] == "missing_details" and refused["missing"] == ["time_text"],
+          "a booking with no start time is refused, not proposed")
+    check(fresh.state.get("pending_write") in (None, {}),
+          "and nothing is left waiting for a yes the player cannot give")
+    check("start time" in refused["summary"],
+          "the refusal says which detail is missing, in words to ask with")
+
+    # The other half: a bad call must not wreck a good proposal that is already
+    # waiting. The player's yes still has to book the thing they agreed to.
+    wanted_slot = store.hhmm(next(s for s in store.slot_range(day, 90)
+                                  if not store.is_past(day, s)
+                                  and store.free_courts(day, s, 90, "")))
+    good = dict(date_text="tomorrow", time_text=wanted_slot, duration_minutes=90,
+                court_id="", player_name="Rim", phone="99 444 555", players=2)
+    chat = FakeContext("hole-2").says("a court tomorrow please")
+    proposed = guardrails.require_confirmation(FakeTool("book_court"), good, chat)
+    check(proposed["status"] == "confirmation_required",
+          "a complete booking is still proposed as before")
+    chat.says("yes, go ahead")                      # the player agrees
+    guardrails.require_confirmation(FakeTool("book_court"), timeless, chat)   # a bad call lands
+    allowed = guardrails.require_confirmation(FakeTool("book_court"), good, chat)
+    check(allowed is None,
+          "a malformed call in between does not cost the player their yes")
+
+    # --- and no read-back ever has a hole in it ---------------------------
+
+    for name, call_args in (
+        ("book_court", good),
+        ("book_private_training", dict(good, coach_name=store.coaches()[0]["name"],
+                                       duration_minutes=60, level="beginner")),
+    ):
+        said = guardrails._read_back(name, call_args)
+        check("  " not in said and " at  " not in said and not said.endswith(" at"),
+              f"the {name} read-back is a whole sentence: {said!r}")
+
     # --- the quote is the court the player will actually be charged for ----
 
     # Every court but `dearest` is booked at 10:00 by the block above, so "the

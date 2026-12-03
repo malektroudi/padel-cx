@@ -16,20 +16,24 @@ conversation behaves.
 
 | | |
 | --- | --- |
-| Eval suite (needs a key) | **16 / 16 scored case-runs** — 17 cases, LLM-judged, on `gemini-3.5-flash-lite`; the 17th ran out of daily quota and is reported unscored, not failed |
-| Invariants (no key, no LLM) | **36 / 36** — concurrency, idempotency, and what the player agreed to |
+| Eval suite (needs a key) | **17 / 17 case-runs** — every case scored 1.00 by the LLM judge on `gemini-3.5-flash-lite`, none unscored |
+| Invariants (no key, no LLM) | **43 / 43** — concurrency, idempotency, and what the player agreed to |
 | Voice path (needs a key) | **16 / 16** — a court booked by phone: the gate, the read-back, the digits, the reference, the silence |
 | What the caller heard (no key, no LLM) | **23 / 23** — the voice suite's own ears: spoken digits, spoken prices, spelled references |
 | Booking engine (no key, no LLM) | **27 / 27** — availability, pricing, policy, errors |
 | Eval harness (no key, no LLM) | **26 / 26** — chunking, quota classification, unscored vs failed, no rotted case |
-| What a caller waits | **1.1 s** of silence per turn, **4.2 s** on the first turn of a call |
+| What a caller waits | **1.1 – 1.8 s** of silence per turn, **4.2 – 5.3 s** on a call's first turn |
+| Turn latency, text mode | **p50 2.7 s, p95 4.7 s** over 23 turns; none over 10 s |
 | Every push | the four offline suites run in [CI](.github/workflows/checks.yml) — the eval and voice suites need a key, see below |
 
 **No case-run has ever failed because the agent booked something wrong.** Cases
-have gone red three times and the post-mortems are the interesting part: twice
-the reference answer was wrong and the agent was right, and once the prompt was
-keeping its own copy of a rule that `data/club.json` owned, so editing the club
-left the agent quoting the old one. All three are described below.
+have gone red five times, and the post-mortems are the point of running them:
+twice the reference answer was wrong and the agent was right; once the prompt
+kept its own copy of a rule `data/club.json` owned; once the gate accepted a
+booking proposal with a hole in it; and once a rule I had added to shorten the
+agent's answers shortened them past usefulness. The last three are described
+below — two were real defects and I would not have found either by reading the
+code.
 
 Getting a number that can say that took work, because the free tier caps
 requests two ways: 15 per
@@ -39,10 +43,11 @@ agent: nothing about it was measured. So the report says `ERROR … not scored`
 and leaves those runs out of the denominator, and the runner tells the two
 limits apart — it paces itself under the per-minute budget and re-runs what
 that limit starves, but stops outright on the daily cap, which no amount of
-retrying can fix. The run in the table above is one where all of that
-mattered: the daily cap landed on the seventeenth case, so sixteen were scored,
-all sixteen passed, and the last one reads `ERROR … not scored` rather than
-being counted against an agent that was never asked a question.
+retrying can fix. The 17 / 17 in the table is a run that needed none of
+that, but the run before it needed all of it: the daily cap landed on the
+seventeenth case, so sixteen scored, all sixteen passed, and the last read
+`ERROR … not scored` rather than being counted against an agent that was never
+asked a question.
 
 ### The latency number was measuring the wrong thing
 
@@ -55,16 +60,25 @@ in two:
 
 | | |
 | --- | --- |
-| silence before the first audio, first turn of a call | 4.2 s |
-| silence before the first audio, every turn after that | 1.1 s |
-| the agent then talking | 9.6 – 11.9 s |
+| silence before the first audio, first turn of a call | 4.2 – 5.3 s |
+| silence before the first audio, every turn after that | 1.1 – 1.8 s |
+| the agent then talking | 6.8 – 12.0 s |
 
 A "fourteen-second turn" is one second of waiting and thirteen of talking. The
 caller is not kept waiting at all; they are talked at. That is worth fixing on
-its own, and it is a prompt rule, not an optimisation: the agent used to repeat
-the whole booking back *after* it was confirmed. Telling it to give the
-reference and the price and stop took the closing turn from 13.9 s of speech to
-9.6 s.
+its own, and it is a prompt rule rather than an optimisation: the agent used to
+repeat the whole booking back *after* it was confirmed.
+
+Getting that rule right took two goes, and the second one is the lesson. "Say
+the reference and the price, and nothing else" cut the closing turn from 13.9 s
+to 7.3 s of speech and the model obeyed it to the letter — it stopped saying
+the booking had happened at all, and a case went red on *"Reference P, D, L,
+dash, X, 5, J, S, 3, forty-five dinars."* Four seconds saved, and the caller
+no longer told their court was booked. A rule that says what to leave out has
+to say what to keep: the agent now says it is booked, then the reference and
+the price, and leaves out the day, time and court the player agreed to a moment
+earlier. Same 7.3 s, and the sentence is *"Done, your reference is P, D, L,
+dash, U, U, zero, Y, L, and it's 45 dinars."*
 
 The 4.2 s on the first turn of a call is session setup, not the lookup — it
 measures the same with a tool call in the turn (4.0 s to the call) and with
@@ -85,7 +99,7 @@ three suites, and fails if an API key ever appears in a tracked file.
 
 ```powershell
 .\.venv\Scripts\python.exe tests\test_booking_flow.py      # 27 checks, offline
-.\.venv\Scripts\python.exe tests\test_invariants.py        # 36 checks, offline
+.\.venv\Scripts\python.exe tests\test_invariants.py        # 43 checks, offline
 .\.venv\Scripts\python.exe tests\test_eval_harness.py      # 26 checks, offline
 .\.venv\Scripts\python.exe tests\test_spoken.py            # 23 checks, offline
 .\.venv\Scripts\python.exe tests\voice\test_voice_gate.py  # a real call, needs a key
@@ -142,6 +156,34 @@ agent is told that proposing a booking *is* calling the tool — it never quotes
 price of its own. That rule came out of the evals: two cases failed because the
 agent invented a (correct, as it happened) price in words before calling
 anything, and an unverified price is a bug waiting to happen.
+
+#### The sixth hole, which attacking the gate could not find
+
+The five above came from trying to break it. The sixth came from a plain eval
+run, and it is the one I like best, because the gate was doing its job the whole
+time.
+
+A run called `book_court` with no `time_text`. The callback sits in front of
+ADK's own argument validation, so it never saw a problem: it took the call as a
+proposal, built the sentence
+
+> Court 2 - Panoramic on Friday 04 December at &nbsp; for 90 minutes, 60 TND, for Malek on 98 111 222
+
+— **a read-back with a hole where the start time belongs** — told the agent to
+say that out loud, and banked a fingerprint against it. The player said *"Yes
+please."* The gate then let the call through, exactly as designed, and ADK
+rejected it for the missing argument. The model corrected the call, which was
+a *different* fingerprint, so that was a fresh proposal needing a fresh yes —
+and the caller, who had just agreed, was asked to agree again.
+
+Nothing was ever written, so the guarantee held. But the gate had spent a
+player's consent on a booking that could not exist, and read them a sentence
+with a gap in the one detail they would most want to check. A call that cannot
+be written is not a proposal. It is now refused before the state is touched at
+all, with the missing detail named in words the agent can ask with — and
+checked from both sides: an incomplete call leaves nothing waiting for a yes,
+and a malformed call arriving between a good read-back and the player's yes
+does not cost them that yes.
 
 ### 2. The database refuses to double-book
 
@@ -315,7 +357,7 @@ padel_cx/
 data/club.json    courts, coaches, clinics, prices, FAQ - edit freely, no code change
 tests/
   test_booking_flow.py  27 checks over the booking engine
-  test_invariants.py    36 checks: concurrency, idempotency, what the player agreed to
+  test_invariants.py    43 checks: concurrency, idempotency, what the player agreed to
   test_eval_harness.py  26 checks over the eval harness itself
   test_spoken.py        23 checks over the voice suite's ears, offline
   evals/                eval set, runner, and a report that says why a case failed

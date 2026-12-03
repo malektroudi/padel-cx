@@ -17,6 +17,13 @@ The tool itself never runs. The same call is allowed through only when:
   neither propose and confirm without the player saying anything, nor write
   something five turns later that the player already refused.
 
+A call that is missing a detail the booking cannot do without is refused before
+any of that, and leaves the state untouched. It is not a proposal: a read-back
+with a hole where the start time should be is not something a player can agree
+to, and banking a fingerprint against one spends their "yes" on a booking that
+could never have been written - after which the corrected call is a new
+proposal and they get asked a second time. That happened.
+
 Counting the player's own utterances is the only measure that holds in both
 modes. An earlier version counted invocations, which works in text and is
 meaningless on the phone: a whole live call is a single invocation, so the
@@ -59,6 +66,40 @@ IDENTITY_ARGS: dict[str, tuple[str, ...]] = {
     "cancel_booking": ("reference",),
     "reschedule_booking": ("reference", "date_text", "time_text"),
 }
+
+
+#: Without these a write is not a proposal, it is a sentence with a hole in it.
+#: Duration and player count are left out on purpose: both have a real default
+#: the tool applies, so leaving them off changes nothing the player would hear.
+REQUIRED_ARGS: dict[str, tuple[str, ...]] = {
+    "book_court": ("date_text", "time_text", "player_name", "phone"),
+    "book_private_training": ("date_text", "time_text", "coach_name",
+                              "player_name", "phone"),
+    "book_group_session": ("session_id", "date_text", "player_name", "phone"),
+    "cancel_booking": ("reference",),
+    "reschedule_booking": ("reference", "date_text", "time_text"),
+}
+
+#: how to ask the player for each of them
+ARG_NAMES = {
+    "date_text": "the date", "time_text": "the start time",
+    "player_name": "the name for the booking", "phone": "a phone number",
+    "coach_name": "which coach", "session_id": "which session",
+    "reference": "the booking reference",
+}
+
+
+def missing_details(tool_name: str, args: dict[str, Any]) -> list[str]:
+    """Which details this write needs and does not have."""
+    return [name for name in REQUIRED_ARGS.get(tool_name, ())
+            if not str(args.get(name) or "").strip()]
+
+
+def _spoken_and(items: list[str]) -> str:
+    """["the date", "the start time"] -> "the date and the start time"."""
+    if len(items) < 2:
+        return "".join(items)
+    return ", ".join(items[:-1]) + " and " + items[-1]
 
 
 def _normalise(name: str, value: Any) -> str:
@@ -204,6 +245,23 @@ def require_confirmation(tool: BaseTool, args: dict[str, Any], tool_context: Too
     if tool.name not in WRITE_TOOLS:
         return None
 
+    # A call that could not be written is not a proposal. Refuse it here,
+    # before the state is touched at all: an incomplete call must neither
+    # create a proposal the player cannot check nor destroy a good one that is
+    # already waiting for their answer.
+    missing = missing_details(tool.name, args)
+    if missing:
+        wanted = _spoken_and([ARG_NAMES.get(name, name) for name in missing])
+        return {
+            "status": "missing_details",
+            "summary": (f"NOT BOOKED, and not proposed either: {tool.name} needs "
+                        f"{wanted}. Nothing was said to the player and nothing is "
+                        f"waiting on their answer. Ask them for what is missing, or "
+                        f"call {tool.name} again with every detail filled in - do not "
+                        f"read a booking back until you have them all."),
+            "missing": missing,
+        }
+
     heard = heard_from_player(tool_context)
     key = fingerprint(tool.name, args)
     pending = tool_context.state.get("pending_write") or {}
@@ -218,22 +276,23 @@ def require_confirmation(tool: BaseTool, args: dict[str, Any], tool_context: Too
         tool_context.state["confirmed_write_count"] = int(tool_context.state.get("confirmed_write_count", 0)) + 1
         return None
 
+    read_back = _read_back(tool.name, args)
     tool_context.state["pending_write"] = {
         "fingerprint": key,
         "invocation_id": tool_context.invocation_id,
         "heard": heard,
         "tool": tool.name,
-        "read_back": _read_back(tool.name, args),
+        "read_back": read_back,
     }
     verb = "cancel" if tool.name == "cancel_booking" else "move" if tool.name == "reschedule_booking" else "book"
     return {
         "status": "confirmation_required",
         "summary": (f"NOT BOOKED. Nothing has been written and there is no reference. "
                     f"Do not tell the player it is done. Say this back to them and wait for "
-                    f"a clear yes: \"{_read_back(tool.name, args)}\". Then call {tool.name} "
+                    f"a clear yes: \"{read_back}\". Then call {tool.name} "
                     f"again with the same arguments. If you get this answer a second time, "
                     f"it is still not booked: say the sentence again, do not invent an "
                     f"outcome."),
-        "read_back": _read_back(tool.name, args),
+        "read_back": read_back,
         "verb": verb,
     }
