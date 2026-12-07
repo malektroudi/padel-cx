@@ -48,7 +48,7 @@ free Gemini key — see [Run it](#run-it) below, which takes about a minute more
 
 | | |
 | --- | --- |
-| Eval suite (needs a key) | **17 / 17 case-runs** — every case scored 1.00 by the LLM judge on `gemini-3.5-flash-lite`, none unscored |
+| Eval suite (needs a key) | **17 / 17 case-runs** — every case scored 1.00 by the LLM judge on `gemini-3.5-flash-lite`, none unscored; clean on two different weekdays |
 | Invariants (no key, no LLM) | **90 / 90** — concurrency, idempotency, and what the player agreed to |
 | Voice path, typed in (needs a key) | **16 / 16** — a court booked by phone: the gate, the read-back, the digits, the reference, the silence |
 | Voice path, spoken aloud (needs a key) | **18 / 18** — the same booking from synthesised caller audio: what the ears heard, in French too |
@@ -56,7 +56,7 @@ free Gemini key — see [Run it](#run-it) below, which takes about a minute more
 | Booking engine (no key, no LLM) | **27 / 27** — availability, pricing, policy, errors |
 | Eval harness (no key, no LLM) | **26 / 26** — chunking, quota classification, unscored vs failed, no rotted case |
 | What a caller waits | **1.3 – 2.1 s** of silence per turn, **4.2 – 6.1 s** on a call's first turn |
-| Turn latency, text mode | **p50 2.7 – 8.5 s** across six runs; the p95 swings 4.7 – 50 s, so it is not a benchmark |
+| Turn latency, text mode | **p50 1.9 – 8.5 s** across seven runs; the p95 swings 4.7 – 50 s, so it is not a benchmark |
 | Every push | the four offline suites run in [CI](.github/workflows/checks.yml) — the eval and voice suites need a key, see below |
 
 **No case-run has ever failed because the agent booked something wrong.** Cases
@@ -121,10 +121,10 @@ back out. It belongs with the Twilio bridge, where the live session can be
 opened while the phone is still ringing.
 
 One number worth not dressing up: the text-mode p95 ranges from 4.7 s to 50 s
-across six runs of the same 23 turns. One slow response out of 23 moves it that
+across seven runs of the same 23 turns. One slow response out of 23 moves it that
 far, and the free tier serves whatever it serves. Quoting the 4.7 s run on its
 own would be picking the nice one, so both ends are in the table. The median is
-the honest summary, and even that moves between 2.7 s and 8.5 s.
+the honest summary, and even that moves between 1.9 s and 8.5 s.
 
 So the suite holds a budget instead of a number. No turn may leave the
 caller in silence for more than 8 seconds, or talk for more than 25 without
