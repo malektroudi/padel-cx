@@ -1,6 +1,10 @@
 # Pinned: an agent's behaviour changes with its framework, so the eval numbers
 # in the README only mean something against a known version.
-google-adk[eval]==2.15.1
+# The db extra brings sqlalchemy, which ADK's DatabaseSessionService needs:
+# serve.py keeps sessions on disk so a dropped call does not lose the booking
+# the player already agreed to. (aiosqlite, which that URL needs, is a core
+# requirement of google-adk, so it is not named here.)
+google-adk[db,eval]==2.15.1
 
 # tests/voice/live_driver.py loads padel_cx/.env itself, the way `adk` does.
 # It arrives with google-adk today; pinned here so a visitor's install does

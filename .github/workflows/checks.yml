@@ -51,6 +51,9 @@ jobs:
       - name: What the caller heard
         run: python tests/test_spoken.py
 
+      - name: A dropped call keeps its booking
+        run: python tests/test_session_persistence.py
+
       - name: No secret reached a tracked file
         run: |
           if git grep -nIE '(AIza[0-9A-Za-z_-]{20,}|AQ\.[0-9A-Za-z_-]{20,})' -- . ':!.github/workflows/checks.yml'; then

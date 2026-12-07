@@ -10,3 +10,6 @@ data/padel.db-shm
 tests/evals/.sandbox/
 tests/evals/.last_run.json
 tests/evals/.chunks/
+data/sessions.db
+data/sessions.db-wal
+data/sessions.db-shm

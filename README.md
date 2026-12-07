@@ -38,10 +38,11 @@ PASS  a booking already cancelled: gate refuses (not_possible) and so does the
 PASS  the price in the read-back is the price that gets charged
 ```
 
-Three more suites run the same way, all without a key: `test_booking_flow.py`
+Four more suites run the same way, all without a key: `test_booking_flow.py`
 (27 checks over the engine), `test_eval_harness.py` (26 over the eval runner's
-own logic), `test_spoken.py` (23 over whether the voice suite can actually
-hear). To talk to the agent, or to run the evals and the live call, you need a
+own logic), `test_spoken.py` (27 over whether the voice suite can actually
+hear), `test_session_persistence.py` (8 over whether a dropped call keeps the
+booking the player already agreed to). To talk to the agent, or to run the evals and the live call, you need a
 free Gemini key — see [Run it](#run-it) below, which takes about a minute more.
 
 ## Evidence
@@ -57,7 +58,8 @@ free Gemini key — see [Run it](#run-it) below, which takes about a minute more
 | Eval harness (no key, no LLM) | **26 / 26** — chunking, quota classification, unscored vs failed, no rotted case |
 | What a caller waits | **1.3 – 2.1 s** of silence per turn, **4.2 – 6.1 s** on a call's first turn |
 | Turn latency, text mode | **p50 1.9 – 8.5 s** across seven runs; the p95 swings 4.7 – 50 s, so it is not a benchmark |
-| Every push | the four offline suites run in [CI](.github/workflows/checks.yml) — the eval and voice suites need a key, see below |
+| A dropped call (no key, no LLM) | **8 / 8** — the proposal, the utterance count and the player's yes all survive a reconnect |
+| Every push | the five offline suites run in [CI](.github/workflows/checks.yml) — the eval and voice suites need a key, see below |
 
 **No case-run has ever failed because the agent booked something wrong.** Cases
 have gone red five times, and the post-mortems are the point of running them:
@@ -141,6 +143,7 @@ three suites, and fails if an API key ever appears in a tracked file.
 .venv/Scripts/python tests/test_invariants.py        # 105 checks, no key
 .venv/Scripts/python tests/test_eval_harness.py      # 26 checks, no key
 .venv/Scripts/python tests/test_spoken.py            # 27 checks, no key
+.venv/Scripts/python tests/test_session_persistence.py  # 8 checks, no key
 .venv/Scripts/python tests/voice/test_voice_gate.py  # a real call, needs a key
 .venv/Scripts/python tests/voice/test_voice_audio.py # the same call, spoken aloud
 .venv/Scripts/python tests/voice/make_fixtures.py    # re-synthesise the caller (Windows)
@@ -293,6 +296,50 @@ it **and** the tool refuses it. If either ever changes its mind alone, a player
 goes back to agreeing to something that cannot happen. And one case runs the
 other way — a bookable court is still proposed and a yes still writes it,
 because a gate that refuses everything is safe and useless.
+
+#### And a dropped call keeps its booking
+
+The gate keeps two things outside itself: **what the player was asked to agree
+to**, in session state, and **how many times they have spoken**, counted from
+the session's own events. Both live in whatever session service ADK was given,
+and ADK's default keeps them in memory.
+
+Which makes a dropped connection a lost booking in the most annoying way
+available. The player says "yes, book it", the line goes, they ring back — and
+the agent either asks them to confirm the same booking again or has no idea one
+was ever discussed. On Cloud Run that is not an edge case: the default request
+timeout cuts a WebSocket at five minutes, and scaling down terminates live
+connections.
+
+[`serve.py`](serve.py) is therefore the way to run it — the same dev UI, with
+the sessions in `data/sessions.db`, so it is one flag nobody has to remember.
+(The flag, if you prefer the CLI, is
+`adk web . --session_service_uri sqlite+aiosqlite:///data/sessions.db`. Note the
+driver: ADK's own `--help` suggests `sqlite://`, which fails with *"resolves to
+a synchronous driver"*.)
+
+[`tests/test_session_persistence.py`](tests/test_session_persistence.py) checks
+that this fixes the thing it claims to, with no key and no model — the gate is a
+plain callback and a session service is plain storage. It proposes a booking
+through the real gate, writes the session to disk, **builds a second service the
+way a restarted process would**, and reads it back:
+
+```
+PASS  the conversation is still there after the call dropped
+PASS  and so is what the player was asked to agree to
+PASS  word for word, so they are not asked to agree to something else
+PASS  and their one utterance is still counted, which the gate's arithmetic depends on
+PASS  the yes on the second connection books it
+PASS  with the in-memory default the conversation is gone entirely
+```
+
+The utterance count is the easy one to overlook. The gate allows a write when
+`heard == pending["heard"] + 1`, so persisting the proposal without persisting
+the events would restore a proposal that could never be confirmed again — the
+arithmetic would be comparing against a count that had reset to zero. The last
+line is there to keep the first six honest: it asserts the default really does
+lose everything, so the suite would notice if persistence quietly stopped being
+the thing under test.
 
 ### 2. The database refuses to double-book
 
@@ -496,12 +543,17 @@ key as described below, then from the repo root:
 
 ```bash
 .venv/Scripts/python check_setup.py     # key, models, one real API call
-.venv/Scripts/adk web .                 # dev UI at http://127.0.0.1:8000
+.venv/Scripts/python serve.py           # dev UI at http://127.0.0.1:8000
 ```
 
 On macOS and Linux that is `.venv/bin/python` and `.venv/bin/adk`; every
 `.venv/Scripts/...` below works the same way. The commands assume you are in
 the repo root.
+
+`serve.py` is `adk web .` with the sessions kept on disk, which matters more
+than it sounds — see [below](#and-a-dropped-call-keeps-its-booking). `adk web .`
+works too and is fine for poking at the agent; it just forgets a conversation
+the moment the connection goes.
 
 Pick **padel_cx**, then type — or click the microphone and talk to it. Voice
 runs on `gemini-3.1-flash-live-preview`: you speak, it speaks back, and it can
@@ -542,6 +594,7 @@ tests/
   test_invariants.py    105 checks: concurrency, idempotency, what the player agreed to
   test_eval_harness.py  26 checks over the eval harness itself
   test_spoken.py        27 checks over the voice suites' ears, offline
+  test_session_persistence.py  8 checks: a dropped call keeps its booking
   evals/                eval set, runner, and a report that says why a case failed
   voice/                a real phone call per run: live session, audio, timings
     live_driver.py      speaks turns into one live session; times silence and speech
@@ -550,6 +603,7 @@ tests/
     test_voice_audio.py the same booking, spoken aloud: what the ears actually heard
     make_fixtures.py    synthesises the caller's turns (Windows speech, no account)
     fixtures/           those turns as committed 16 kHz WAVs, so runs are identical
+serve.py          the dev UI, with sessions on disk so a dropped call survives
 check_setup.py    verifies ADK, the key, the models, one live call
 ```
 
@@ -584,7 +638,7 @@ but no telephony carries it) — and with it the only latency worth chasing, the
 4.2 s of session setup on a call's first turn, which can happen while the phone
 rings; deployment to Cloud Run (where the request timeout would cut a call at
 five minutes unless raised, and a dropped connection would lose the pending
-read-back, since session state is still in memory);
+read-back on any run that forgets to use `serve.py`);
 OpenTelemetry traces and the operational metrics that matter for a voice line
 (containment, completion, turns-to-book); and PII hygiene — phone numbers are
 stored and logged in the clear.
