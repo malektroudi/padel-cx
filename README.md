@@ -26,7 +26,7 @@ python -m venv .venv
 ```
 
 Needs Python 3.12. That last command is the one to run first if you only run
-one: 90 checks that try to break the booking guarantee, each printing what it
+one: 105 checks that try to break the booking guarantee, each printing what it
 attacked in a sentence.
 
 ```
@@ -49,7 +49,7 @@ free Gemini key — see [Run it](#run-it) below, which takes about a minute more
 | | |
 | --- | --- |
 | Eval suite (needs a key) | **17 / 17 case-runs** — every case scored 1.00 by the LLM judge on `gemini-3.5-flash-lite`, none unscored; clean on two different weekdays |
-| Invariants (no key, no LLM) | **90 / 90** — concurrency, idempotency, and what the player agreed to |
+| Invariants (no key, no LLM) | **105 / 105** — concurrency, idempotency, and what the player agreed to |
 | Voice path, typed in (needs a key) | **16 / 16** — a court booked by phone: the gate, the read-back, the digits, the reference, the silence |
 | Voice path, spoken aloud (needs a key) | **18 / 18** — the same booking from synthesised caller audio: what the ears heard, in French too |
 | What the caller heard (no key, no LLM) | **27 / 27** — the voice suites' own ears: spoken digits, spoken prices, spelled references, which language |
@@ -138,7 +138,7 @@ three suites, and fails if an API key ever appears in a tracked file.
 
 ```bash
 .venv/Scripts/python tests/test_booking_flow.py      # 27 checks, no key
-.venv/Scripts/python tests/test_invariants.py        # 90 checks, no key
+.venv/Scripts/python tests/test_invariants.py        # 105 checks, no key
 .venv/Scripts/python tests/test_eval_harness.py      # 26 checks, no key
 .venv/Scripts/python tests/test_spoken.py            # 27 checks, no key
 .venv/Scripts/python tests/voice/test_voice_gate.py  # a real call, needs a key
@@ -539,7 +539,7 @@ padel_cx/
 data/club.json    courts, coaches, clinics, prices, FAQ - edit freely, no code change
 tests/
   test_booking_flow.py  27 checks over the booking engine
-  test_invariants.py    90 checks: concurrency, idempotency, what the player agreed to
+  test_invariants.py    105 checks: concurrency, idempotency, what the player agreed to
   test_eval_harness.py  26 checks over the eval harness itself
   test_spoken.py        27 checks over the voice suites' ears, offline
   evals/                eval set, runner, and a report that says why a case failed

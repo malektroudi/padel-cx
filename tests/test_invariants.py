@@ -136,8 +136,31 @@ def main() -> int:
     check(rebooked[1]["reference"] != first[1]["reference"], "the rebooking is a new booking, not the cancelled one")
 
     # 3. the write gate ----------------------------------------------------
-    args = {"date_text": "tomorrow", "time_text": "18:00", "duration_minutes": 90,
-            "court_id": "C1", "player_name": "Malek", "phone": "98111222", "players": 4}
+
+    def a_free_court(minutes: int = 90) -> tuple[dict, str]:
+        """A court and hour that really are free tomorrow, from the engine.
+
+        These checks used to name "Court 1 at 18:00" and passed for weeks,
+        because the gate would propose a booking whether or not it could be
+        written. Now that it refuses the impossible, the hardcoding showed up
+        for what it was: the club's Tuesday clinic owns Court 1 at 19:00, a
+        90-minute booking from 18:00 runs into it, and "tomorrow" is a Tuesday
+        once a week. The slot has to be asked for, not assumed.
+        """
+        when = store.parse_date("tomorrow")
+        for slot in store.slot_range(when, minutes):
+            if store.is_past(when, slot):
+                continue
+            free = store.free_courts(when, slot, minutes, "")
+            if free:
+                return free[0], store.hhmm(slot)
+        raise AssertionError(f"no court free tomorrow for {minutes} minutes")
+
+    gate_court, gate_time = a_free_court()
+    gate_price = f"{store.price_for(gate_court, 90):g}"
+    args = {"date_text": "tomorrow", "time_text": gate_time, "duration_minutes": 90,
+            "court_id": gate_court["id"], "player_name": "Malek",
+            "phone": "98111222", "players": 4}
 
     ctx = FakeContext("inv-1").says("book me a court tomorrow at six")
     blocked = guardrails.require_confirmation(FakeTool("book_court"), args, ctx)
@@ -145,8 +168,11 @@ def main() -> int:
           "a first booking call is intercepted, not executed")
     check("NOT BOOKED" in blocked["summary"] and "no reference" in blocked["summary"],
           "the blocked answer cannot be mistaken for a booking")
-    check("Court 1" in blocked["read_back"] and "60" in blocked["read_back"],
-          "the read-back names the court and the price the player must agree to")
+    check(blocked is not None
+          and gate_court["name"] in blocked["read_back"]
+          and gate_price in blocked["read_back"],
+          f"the read-back names the court and the price the player must agree to "
+          f"({gate_court['name']}, {gate_price})")
 
     same_turn = guardrails.require_confirmation(FakeTool("book_court"), args, ctx)
     check(same_turn is not None, "proposing and confirming inside one turn is still blocked")
@@ -159,9 +185,20 @@ def main() -> int:
     reworded = FakeContext("inv-3").says("tomorrow at six please")
     reworded.state["pending_write"] = {
         "fingerprint": guardrails.fingerprint("book_court", args), "heard": 0}
-    restated = dict(args, date_text=store.parse_date("tomorrow").isoformat(), time_text="6pm")
+    # The same slot said a different way. Both spellings have to come from the
+    # derived hour, not from a hardcoded "6pm" that stops meaning the same
+    # thing the moment the hour is chosen rather than assumed.
+    hour, minute = (int(part) for part in gate_time.split(":"))
+    casual = (f"{hour % 12 or 12}" + (f":{minute:02d}" if minute else "")
+              + ("am" if hour < 12 else "pm"))
+    restated = dict(args, date_text=store.parse_date("tomorrow").isoformat(),
+                    time_text=casual)
+    check(store.parse_time(casual) == store.parse_time(gate_time),
+          f"{casual!r} and {gate_time!r} are the same time, so this check means "
+          f"something")
     check(guardrails.require_confirmation(FakeTool("book_court"), restated, reworded) is None,
-          "rewording the same slot ('tomorrow 6pm' -> an ISO date) does not force a second ask")
+          f"rewording the same slot ({casual!r} and an ISO date) does not force "
+          f"a second ask")
 
     switched = FakeContext("inv-4").says("actually, court four")
     switched.state["pending_write"] = {
@@ -197,8 +234,12 @@ def main() -> int:
         talk.says("yes")
         return guardrails.require_confirmation(FakeTool(tool_name), confirmation or proposal, talk)
 
-    booking = dict(date_text="tomorrow", time_text="18:00", duration_minutes=90, court_id="C1",
-                   player_name="Malek", phone="98 111 222", players=4)
+    # Re-derived: earlier checks in this suite book courts, so a slot that was
+    # free at the top of the file need not still be.
+    deal_court, deal_time = a_free_court()
+    booking = dict(date_text="tomorrow", time_text=deal_time, duration_minutes=90,
+                   court_id=deal_court["id"], player_name="Malek",
+                   phone="98 111 222", players=4)
 
     check(answered_next_turn("book_court", booking) is None,
           "a yes in the very next turn books, as it should")
@@ -610,6 +651,29 @@ def main() -> int:
     saying.says("yes please")
     check(guardrails.require_confirmation(FakeTool("book_court"), doable, saying) is None,
           "and their yes still writes it")
+
+    # --- and no weekday is a special case ---------------------------------
+
+    # Three times now a check has been written against whatever weekday it
+    # happened to be, and gone red days later on another one. The clinics in
+    # club.json move with the weekday, so this walks all seven and asks the
+    # only question these suites need answered: is there a court to book, and
+    # does the gate agree it can be booked?
+    for ahead in range(7):
+        a_day = store.today() + timedelta(days=ahead + 1)
+        slots = [s for s in store.slot_range(a_day, 90)
+                 if not store.is_past(a_day, s) and store.free_courts(a_day, s, 90, "")]
+        check(bool(slots),
+              f"{a_day.strftime('%A')} has an hour with a free court for 90 minutes")
+        if slots:
+            court = store.free_courts(a_day, slots[0], 90, "")[0]
+            why_not = guardrails._why_not("book_court", dict(
+                date_text=a_day.isoformat(), time_text=store.hhmm(slots[0]),
+                duration_minutes=90, court_id=court["id"],
+                player_name="Probe", phone="90000000", players=2))
+            check(why_not == "",
+                  f"and the gate agrees {court['id']} at {store.hhmm(slots[0])} is "
+                  f"bookable that {a_day.strftime('%A')} (said {why_not!r})")
 
     # --- club policy lives in one place -----------------------------------
 
